@@ -194,7 +194,8 @@ def provider_record(item, source, kind):
         raise ValueError('Unknown provider.')
     return {'id': ident, 'title': item.get('title') or item.get('label') or '',
             'source': source, 'type': kind, 'path': path, 'art': item.get('art') or {},
-            'artist': item.get('artist') or [], 'year': item.get('year', 0)}
+            'artist': item.get('artist') or [], 'album': item.get('album') or '',
+            'duration': item.get('duration', 0), 'year': item.get('year', 0)}
 
 
 def collect_providers(query, spotify, plex, current):
@@ -261,6 +262,13 @@ def list_item(record):
         tag.setMediaType(kind)
         tag.setDbId(positive_id(record['id']))
         tag.setYear(record.get('year', 0))
+    elif kind == 'song':
+        tag = item.getMusicInfoTag()
+        tag.setMediaType('song')
+        tag.setTitle(record['title'])
+        tag.setArtist(join_names(record.get('artist')))
+        tag.setAlbum(record.get('album', ''))
+        tag.setDuration(record.get('duration', 0))
     return item
 
 
@@ -286,8 +294,9 @@ def run(args):
     if set(args) - allowed:
         raise ValueError('Unknown search argument.')
     window, mapping = target(args)
-    query = args.get('query', home().getProperty(PREFIX + 'Query')).strip()
-    if len(query) > 256:
+    raw_query = args.get('query', home().getProperty(PREFIX + 'Query'))
+    query = raw_query.strip()
+    if len(raw_query) > 256:
         raise ValueError('Search queries must contain at most 256 characters.')
     for flag in ('spotify', 'plex'):
         if flag in args and args[flag] not in ('true', 'false'):
@@ -295,10 +304,11 @@ def run(args):
     token = uuid.uuid4().hex
     win = home()
     publish(win, PREFIX + 'Request', token)
-    publish(win, PREFIX + 'Query', query)
+    if 'query' in args:
+        publish(win, PREFIX + 'Query', raw_query)
     publish(win, PREFIX + 'Busy', 'true' if words(query) else '')
     current = lambda: (win.getProperty(PREFIX + 'Request') == token
-                       and win.getProperty(PREFIX + 'Query') == query)
+                       and win.getProperty(PREFIX + 'Query') == raw_query)
     try:
         if not words(query):
             store(rank('', []), set(), window, mapping)
@@ -315,7 +325,7 @@ def run(args):
         if current() and (more or failed):
             store(rank(query, records + more), errors | failed, window, mapping)
     finally:
-        if current():
+        if win.getProperty(PREFIX + 'Request') == token:
             publish(win, PREFIX + 'Busy', '')
 
 
@@ -369,7 +379,9 @@ def activate(record):
         safe = provider_record({'file': record['path'], 'title': record['title']}, source, kind)
         path = safe['path']
         if source == 'spotify' and kind == 'song':
-            rpc('Player.Open', item={'file': path})
+            item = list_item(record)
+            item.setPath(path)
+            xbmc.Player().play(path, item)
         elif source == 'plex':
             xbmc.executebuiltin('RunPlugin(' + path + ')')
         else:

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="1.0.0" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="1.0.1" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -10,7 +10,10 @@
     <description lang="en_GB">Publishes next-track metadata and the final fifteen-second countdown. Routes music actions through Spotify Kodi Connect and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v1.0.0
+    <news>v1.0.1
+Preserve live Search text and ignore superseded queries. Keep Spotify song titles, artists, albums, durations, and artwork during Search playback.
+
+v1.0.0
 Add the Starlight next-track service, Spotify music actions, and ranked library search.</news>
     <assets>
       <icon>resources/icon.png</icon>

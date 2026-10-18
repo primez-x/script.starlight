@@ -4,12 +4,13 @@ import sys
 import types
 
 
-class VideoTag:
+class InfoTag:
     FIELDS = {'setDbId': 'dbid', 'setMediaType': 'mediatype', 'setTitle': 'title',
               'setYear': 'year', 'setPlot': 'plot', 'setDuration': 'duration',
               'setGenres': 'genre', 'setRating': 'rating', 'setPlaycount': 'playcount',
               'setTrailer': 'trailer', 'setTvShowTitle': 'tvshowtitle', 'setSeason': 'season',
-              'setEpisode': 'episode', 'setFilenameAndPath': 'filenameandpath', 'setCast': 'cast'}
+              'setEpisode': 'episode', 'setFilenameAndPath': 'filenameandpath', 'setCast': 'cast',
+              'setArtist': 'artist', 'setAlbum': 'album'}
 
     def __init__(self, info):
         self.info = info
@@ -47,7 +48,10 @@ class ListItem:
         self.path = path
 
     def getVideoInfoTag(self):
-        return VideoTag(self.info)
+        return InfoTag(self.info)
+
+    def getMusicInfoTag(self):
+        return InfoTag(self.info)
 
 
 class Control:
@@ -85,6 +89,7 @@ class Kodi:
     def __init__(self):
         self.windows, self.labels, self.conditions = {}, {}, set()
         self.calls, self.builtins, self.notices, self.infos = [], [], [], []
+        self.plays = []
         self.responses = {}
         self.selection = -1
         self.skin = 'skin.starlight'
@@ -108,6 +113,8 @@ class Kodi:
         xbmc.executebuiltin = self.builtins.append
         xbmc.getSkinDir = lambda: self.skin
         xbmc.Actor = lambda **values: types.SimpleNamespace(**values)
+        xbmc.Player = lambda: types.SimpleNamespace(
+            play=lambda path, item=None: self.plays.append((path, item)))
         xbmc.LOGWARNING = 2
         xbmc.log = lambda *args: None
         xbmc.Monitor = type('Monitor', (), {'waitForAbort': lambda monitor, timeout: False})

@@ -37,7 +37,7 @@ def spotify_search(kind, query, current=lambda: True):
     while current() and count < 100 and page_count < 2:
         page_count += 1
         result = rpc('Files.GetDirectory', directory=path, media='music',
-                     properties=['title', 'artist', 'year', 'art'])
+                     properties=['title', 'artist', 'album', 'duration', 'year', 'art'])
         next_offset = None
         for row in result.get('files', []):
             parsed = urlsplit(row.get('file', ''))

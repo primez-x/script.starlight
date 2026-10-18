@@ -7,7 +7,8 @@ Actions: missing current ID; incorrect playlist fallback; route injection;
 ambiguous artist/album identity; track changes during lookup; local music routes.
 Search: wrong word boundary; unstable ties; watched-first order; source mixing;
 missing pagination; unavailable providers; stale requests; invalid playback IDs;
-empty query; malformed input; unsupported commands; unbounded control IDs.
+empty query; malformed input; unsupported commands; unbounded control IDs;
+live query whitespace loss; delayed query overwrite; relay music metadata loss.
 """
 import importlib
 import json
@@ -315,6 +316,7 @@ class SearchTests(RuntimeCase):
         search.run({'query': 'old', 'window': '11101', 'control': '510'})
         self.assertFalse(self.kodi.window(11101).getControl(510).items)
         self.assertEqual(self.home.getProperty('Starlight.Search.Request'), 'newer')
+        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), 'true')
 
     def test_invalid_window_control_and_source_rejected_before_queries(self):
         search = self.module('search')
@@ -357,10 +359,18 @@ class ProviderContractTests(RuntimeCase):
         path = 'http://127.0.0.1:52309/track/0123456789ABCDEFGHIJKL/283636ms.xwav'
         self.kodi.responses['Player.Open'] = {'result': 'OK'}
         search = self.module('search')
-        record = search.provider_record({'file': path, 'title': 'Awake'}, 'spotify', 'song')
+        record = search.provider_record({'file': path, 'title': 'Awake',
+            'artist': ['Tycho'], 'album': 'Awake', 'duration': 283,
+            'art': {'thumb': 'cover.jpg'}}, 'spotify', 'song')
         self.assertEqual(record['id'], '0123456789ABCDEFGHIJKL')
         search.activate(record)
-        self.assertEqual(self.kodi.calls[-1]['params'], {'item': {'file': path}})
+        self.assertEqual(len(self.kodi.plays), 1)
+        played_path, item = self.kodi.plays[0]
+        self.assertEqual(played_path, path)
+        self.assertEqual(item.info, {'title': 'Awake', 'artist': 'Tycho',
+                                   'album': 'Awake', 'duration': 283,
+                                   'mediatype': 'song'})
+        self.assertEqual(item.art, {'thumb': 'cover.jpg'})
         for bad in (path.replace('127.0.0.1', 'example.com'), path.replace('52309', '80'),
                     path + '?other=1', path + '#fragment', path.replace('/track/', '/other/'),
                     path.replace('283636ms', '0ms'), path.replace('127.0.0.1', 'name@127.0.0.1')):
@@ -452,6 +462,28 @@ class BoundaryTests(RuntimeCase):
         search.run({'query': 'old'})
         self.assertFalse(self.kodi.window(11101).getControl(510).items)
         self.assertEqual(self.home.getProperty('Starlight.Search.Query'), 'newer text')
+        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), '')
+
+    def test_live_query_keeps_spaces_while_search_uses_normalized_words(self):
+        self.home.setProperty('Starlight.Search.Query', 'star ')
+        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': {'movies': [
+            {'movieid': 5, 'title': 'Star Wars'}], 'limits': {'total': 1, 'end': 1}}}
+        self.module('search').run({'window': '11101', 'control': '510'})
+        self.assertEqual(self.home.getProperty('Starlight.Search.Query'), 'star ')
+        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), '')
+        self.assertEqual([row.label for row in self.kodi.window(11101).getControl(510).items], ['Star Wars'])
+
+    def test_delayed_search_cannot_replace_newer_live_query(self):
+        self.home.setProperty('Starlight.Search.Query', 'star')
+        original = self.home.setProperty
+        def publish(name, value):
+            original(name, value)
+            if name == 'Starlight.Search.Request':
+                original('Starlight.Search.Query', 'star wars')
+        self.home.setProperty = publish
+        self.module('search').run({'window': '11101', 'control': '510'})
+        self.assertEqual(self.home.getProperty('Starlight.Search.Query'), 'star wars')
+        self.assertFalse(self.kodi.window(11101).getControl(510).items)
 
     def test_spotify_song_route_requires_valid_queue_fields(self):
         search = self.module('search')
