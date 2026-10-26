@@ -381,7 +381,13 @@ def activate(record):
         if source == 'spotify' and kind == 'song':
             item = list_item(record)
             item.setPath(path)
-            xbmc.Player().play(path, item)
+            if path.startswith('http://'):
+                item.setMimeType('audio/x-wav')
+                item.setContentLookup(False)
+            playlist = xbmc.PlayList(xbmc.PLAYLIST_MUSIC)
+            playlist.clear()
+            playlist.add(path, item)
+            xbmc.Player().play(playlist, startpos=0)
         elif source == 'plex':
             xbmc.executebuiltin('RunPlugin(' + path + ')')
         else:

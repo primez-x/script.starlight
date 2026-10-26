@@ -12,6 +12,7 @@
     <license>GPL-2.0-or-later</license>
     <news>v1.0.1
 Preserve live Search text and ignore superseded queries. Keep Spotify song titles, artists, albums, durations, and artwork during Search playback.
+Start Search songs in a fresh music queue without stream probes.
 
 v1.0.0
 Add the Starlight next-track service, Spotify music actions, and ranked library search.</news>

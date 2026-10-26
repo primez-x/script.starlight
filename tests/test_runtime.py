@@ -8,7 +8,9 @@ ambiguous artist/album identity; track changes during lookup; local music routes
 Search: wrong word boundary; unstable ties; watched-first order; source mixing;
 missing pagination; unavailable providers; stale requests; invalid playback IDs;
 empty query; malformed input; unsupported commands; unbounded control IDs;
-live query whitespace loss; delayed query overwrite; relay music metadata loss.
+live query whitespace loss; delayed query overwrite; relay music metadata loss;
+old music queue resumes after Search playback; wrong playlist position;
+relay content probes; provider resolution bypass; invalid input clears a queue.
 """
 import importlib
 import json
@@ -354,6 +356,49 @@ class ProviderContractTests(RuntimeCase):
         self.kodi.selection = 0
         self.module('actions').run('music.album', {})
         self.assertEqual(self.kodi.builtins, ['ActivateWindow(Music,"plugin://plugin.audio.spotifykodiconnect/?action=browse_album&albumid=1111111111111111111111",return)'])
+
+    def test_search_song_replaces_the_old_music_queue(self):
+        paths = ('http://127.0.0.1:52309/track/0123456789ABCDEFGHIJKL/283636ms.xwav',
+                 'plugin://plugin.audio.spotifykodiconnect/?action=play_in_queue&'
+                 'track=0123456789ABCDEFGHIJKL&ms=283636&position=4&list=action%3Dsearch_tracks')
+        for path in paths:
+            with self.subTest(path=path):
+                self.kodi.playlists[0] = [('old-song.flac', None), ('old-next.flac', None)]
+                self.kodi.playlists[1] = [('movie.mkv', None)]
+                self.kodi.playlist_id, self.kodi.position = 0, 1
+                search = self.module('search')
+                record = search.provider_record({'file': path, 'title': 'Awake',
+                    'artist': ['Tycho'], 'album': 'Awake', 'duration': 283,
+                    'art': {'thumb': 'cover.jpg'}}, 'spotify', 'song')
+                search.activate(record)
+                queue = self.kodi.playlists[0]
+                self.assertEqual([entry[0] for entry in queue], [record['path']])
+                self.assertEqual((self.kodi.playlist_id, self.kodi.position), (0, 0))
+                self.assertEqual(queue[0][1].info, {'title': 'Awake', 'artist': 'Tycho',
+                    'album': 'Awake', 'duration': 283, 'mediatype': 'song'})
+                self.assertEqual(queue[0][1].art, {'thumb': 'cover.jpg'})
+                self.assertEqual(self.kodi.playlists[1], [('movie.mkv', None)])
+                self.assertFalse(self.kodi.builtins)
+
+    def test_search_relay_does_not_probe_the_python_stream(self):
+        path = 'http://127.0.0.1:52309/track/0123456789ABCDEFGHIJKL/283636ms.xwav'
+        search = self.module('search')
+        record = search.provider_record({'file': path, 'title': 'Awake'}, 'spotify', 'song')
+        search.activate(record)
+        item = self.kodi.plays[0][1]
+        self.assertEqual(item.mime_type, 'audio/x-wav')
+        self.assertFalse(item.content_lookup)
+
+    def test_invalid_search_playback_preserves_the_queue(self):
+        self.kodi.playlists[0] = [('old-song.flac', None)]
+        self.kodi.playlist_id, self.kodi.position = 0, 0
+        search = self.module('search')
+        with self.assertRaises(ValueError):
+            search.activate({'path': 'http://example.com/song.wav', 'source': 'spotify',
+                             'type': 'song', 'title': 'Invalid'})
+        self.assertEqual(self.kodi.playlists[0], [('old-song.flac', None)])
+        self.assertEqual((self.kodi.playlist_id, self.kodi.position), (0, 0))
+        self.assertFalse(self.kodi.plays)
 
     def test_spotify_relay_song_identity_and_playback(self):
         path = 'http://127.0.0.1:52309/track/0123456789ABCDEFGHIJKL/283636ms.xwav'

@@ -28,6 +28,7 @@ class ListItem:
     def __init__(self, label='', label2='', path='', **kwargs):
         self.label, self.label2, self.path = label, label2, path
         self.properties, self.art, self.info = {}, {}, {}
+        self.mime_type, self.content_lookup = '', True
 
     def setProperty(self, name, value):
         self.properties[name] = value
@@ -46,6 +47,12 @@ class ListItem:
 
     def setPath(self, path):
         self.path = path
+
+    def setMimeType(self, value):
+        self.mime_type = value
+
+    def setContentLookup(self, value):
+        self.content_lookup = value
 
     def getVideoInfoTag(self):
         return InfoTag(self.info)
@@ -85,11 +92,24 @@ class Window:
         return self.controls.setdefault(number, Control())
 
 
+class PlayList:
+    def __init__(self, kodi, identity):
+        self.kodi, self.identity = kodi, identity
+
+    def clear(self):
+        self.kodi.playlists[self.identity].clear()
+
+    def add(self, path, item):
+        self.kodi.playlists[self.identity].append((path, item))
+
+
 class Kodi:
     def __init__(self):
         self.windows, self.labels, self.conditions = {}, {}, set()
         self.calls, self.builtins, self.notices, self.infos = [], [], [], []
         self.plays = []
+        self.playlists = {0: [], 1: []}
+        self.playlist_id, self.position = -1, -1
         self.responses = {}
         self.selection = -1
         self.skin = 'skin.starlight'
@@ -105,6 +125,15 @@ class Kodi:
             result = result(request.get('params', {}))
         return json.dumps({'jsonrpc': '2.0', 'id': request['id'], **result})
 
+    def play(self, path, item=None, startpos=-1):
+        if isinstance(path, PlayList):
+            self.playlist_id = path.identity
+            self.position = max(0, startpos)
+            path, item = self.playlists[path.identity][self.position]
+        else:
+            self.position = -1
+        self.plays.append((path, item))
+
     def install(self):
         xbmc = types.ModuleType('xbmc')
         xbmc.executeJSONRPC = self.rpc
@@ -113,8 +142,9 @@ class Kodi:
         xbmc.executebuiltin = self.builtins.append
         xbmc.getSkinDir = lambda: self.skin
         xbmc.Actor = lambda **values: types.SimpleNamespace(**values)
-        xbmc.Player = lambda: types.SimpleNamespace(
-            play=lambda path, item=None: self.plays.append((path, item)))
+        xbmc.Player = lambda: types.SimpleNamespace(play=self.play)
+        xbmc.PlayList = lambda identity: PlayList(self, identity)
+        xbmc.PLAYLIST_MUSIC = 0
         xbmc.LOGWARNING = 2
         xbmc.log = lambda *args: None
         xbmc.Monitor = type('Monitor', (), {'waitForAbort': lambda monitor, timeout: False})
