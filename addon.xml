@@ -9,7 +9,7 @@
     <menu id="kodi.core.main">
       <item library="context.py">
         <label>Pin to Starlight</label>
-        <visible>!String.IsEmpty(Skin.String(Starlight.Config.Applied)) + [ListItem.IsFolder | !String.IsEmpty(ListItem.FileNameAndPath)]</visible>
+        <visible>!String.IsEmpty(Skin.String(Starlight.Config.Applied)) + [[Integer.IsGreater(ListItem.DBID,0) + [String.IsEqual(ListItem.DBType,movie) | String.IsEqual(ListItem.DBType,episode) | String.IsEqual(ListItem.DBType,musicvideo) | String.IsEqual(ListItem.DBType,song) | String.IsEqual(ListItem.DBType,album)]] | String.StartsWith(ListItem.FolderPath,videodb://) | String.StartsWith(ListItem.FolderPath,musicdb://) | String.StartsWith(ListItem.FolderPath,library://) | String.StartsWith(ListItem.FolderPath,plugin://) | String.StartsWith(ListItem.FolderPath,pvr://) | String.StartsWith(ListItem.FolderPath,special://videoplaylists/) | String.StartsWith(ListItem.FolderPath,special://musicplaylists/) | String.StartsWith(ListItem.FolderPath,special://profile/playlists/) | String.IsEqual(ListItem.FolderPath,favourites://)]</visible>
       </item>
     </menu>
   </extension>
@@ -19,7 +19,10 @@
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
     <news>v1.1.0
-Configure hubs, icons, actions, submenus, and Home widgets. Choose sources, shapes, Board or Hero, order, and visibility. Pin sources and items. Save changes as one configuration document.
+Configure hubs, icons, actions, submenus, and Home widgets. Choose sources, shapes, Board or Hero, order, and visibility. Pin sources and items. Save each change as one configuration document in one Kodi write.
+Require a Kodi build with the skinsettingsbatch feature. Older builds show an update message and keep the saved settings.
+Open a hub that has submenu entries from a menu that lists the hub first. Back from a hub root returns to Home.
+Show an unavailable or unsupported widget source on the affected slot and keep the saved widget.
 
 v1.0.1
 Keep Search responses separate by request so delayed workers cannot replace current results or Busy state. Keep Spotify song titles, artists, albums, durations, and artwork during Search playback.

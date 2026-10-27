@@ -1,10 +1,10 @@
-"""Native editors, source chooser, and pins for the Starlight Home configuration."""
+"""Native editors, hub opening, source chooser, and pins for the Starlight Home configuration."""
 import re
 
 import xbmc
 import xbmcgui
 
-from . import config
+from . import config, kodi
 from .kodi import RpcError, rpc
 
 PAGE_NAMES = (('Search', 'search'), ('Home', 'home'), ('Discover', 'discover'),
@@ -26,9 +26,11 @@ MENUS = {
     'hub': lambda entry: [('Hide' if entry['enabled'] else 'Show'), 'Name', 'Icon', 'Action',
                           'Move up', 'Move down', 'Submenu', 'Remove'],
     'sub': lambda entry: ['Name', 'Icon', 'Action', 'Move up', 'Move down', 'Remove'],
-    'widget': lambda entry: [('Hide' if entry['enabled'] else 'Show'), 'Title', 'Source', 'Shape',
-                             'Layout', 'Move up', 'Move down', 'Remove'],
+    'widget': lambda entry: [('Hide' if entry['enabled'] else 'Show'), 'Title', 'Source']
+    + (['Shape'] if entry['layout'] == 'row' else []) + ['Layout', 'Move up', 'Move down', 'Remove'],
 }
+COMMANDS = {'config.repair': (), 'config.reset': (), 'config.hubs': (), 'config.widgets': ('id',),
+            'config.open': ('id',), 'config.focus': ()}
 DEFAULT_ICON = 'more'
 NO_ROOM = 'There is no room. Hide another one first.'
 
@@ -37,7 +39,9 @@ def notify(message):
     xbmcgui.Dialog().notification('Starlight', message, time=4000, sound=False)
 
 
-def select(heading, rows):
+def select(heading, rows, details=False):
+    if details:
+        return xbmcgui.Dialog().select(heading, rows, useDetails=True)
     return xbmcgui.Dialog().select(heading, rows)
 
 
@@ -46,7 +50,7 @@ def ask(heading, current=''):
 
 
 def soft(call, *args):
-    """Turn a user-facing failure into a notice. Damaged data goes up to the repair flow."""
+    """Turn a user-facing failure into a notice. Damaged data goes up to guard."""
     try:
         return call(*args)
     except config.Malformed:
@@ -59,10 +63,12 @@ def soft(call, *args):
 
 
 def guard(call, *args):
+    """Run an editor. Damaged settings are kept and marked, never replaced or prompted for."""
     try:
         soft(call, *args)
     except config.Malformed:
-        repair()
+        soft(config.repair)
+        notify('The Home settings are damaged. Open Home to reset them.')
 
 
 def attempt(edit):
@@ -73,10 +79,18 @@ def view():
     return config.read() or config.default_config()
 
 
-def entry_rows(entries, slots, name):
+def entry_rows(entries, slots, name, states=None):
     shown = config.shown(entries, slots)
-    return [entry[name] + ('' if entry['enabled'] and entry in shown else
-                           ' (hidden)' if not entry['enabled'] else ' (no room)') for entry in entries]
+    states = states or {}
+
+    def note(entry):
+        if not entry['enabled']:
+            return ' (hidden)'
+        if entry not in shown:
+            return ' (no room)'
+        state = states.get(entry['id'], 'ready')
+        return '' if state == 'ready' else ' (%s)' % state
+    return [entry[name] + note(entry) for entry in entries]
 
 
 def toggle(entries, ident, slots):
@@ -90,12 +104,20 @@ def remove(entries, ident):
     entries.remove(config.find(entries, ident))
 
 
-# Repair
+# Reset
 
-def repair():
-    if config.repair() == 'rejected' and xbmcgui.Dialog().yesno(
-            'Starlight', 'The Home settings are damaged. Reset them to the defaults? The damaged text stays saved.'):
-        config.repair(reset_raw=config.rejected())
+def reset():
+    """Explicit reset of damaged settings. The exact text on screen is checked again before replacement."""
+    raw = config.skin_get(config.CONFIG)
+    try:
+        config.parse(raw)
+        damaged = False
+    except config.Malformed:
+        damaged = bool(raw)
+    if not damaged:
+        notify('The Home settings are not damaged.')
+    elif xbmcgui.Dialog().yesno('Starlight', 'Reset the Home settings to the defaults? The damaged text stays saved.'):
+        soft(config.reset, raw)
 
 
 # Source chooser
@@ -275,16 +297,9 @@ def pick_shape():
     return SHAPE_NAMES[index][1] if index >= 0 else None
 
 
-def board_ok(source, adapters):
-    if source['kind'] == 'adapter':
-        adapter = adapters.get(source['id'])
-        return bool(adapter and adapter['feature'] and adapter['tiles'])
-    return xbmc.getCondVisibility('System.HasCoreFeature(contentoffset)')
-
-
 def pick_layout(widget):
-    adapters = config.registry()
-    layouts = [('Row', 'row')] + ([('Board', 'board')] if board_ok(widget['source'], adapters) else []) + [('Hero', 'hero')]
+    board = config.board_capable(widget['source'], config.available_adapters())
+    layouts = [('Row', 'row')] + ([('Board', 'board')] if board else []) + [('Hero', 'hero')]
     index = select('Layout', [name for name, value in layouts])
     return layouts[index][1] if index >= 0 else None
 
@@ -293,22 +308,18 @@ def change_source(locate):
     picked = choose('widget')
     if not picked:
         return
-    adapters = config.registry()
     entry = current(locate)
     if entry is None:
         raise config.Gone('That item was removed.')
-    compatible = board_ok(picked['source'], adapters)
     layout = None
-    if entry['layout'] == 'board' and not compatible:
-        notify('Choose Row or Hero for this source. Board needs an updated Kodi build.')
+    if entry['layout'] == 'board' and not config.board_capable(picked['source'], config.available_adapters()):
+        notify('Board is not available for this source. Choose Row or Hero.')
         layout = pick_layout(dict(entry, source=picked['source']))
         if layout is None:
             return
 
     def edit(doc):
         widget = config.find(*locate(doc))
-        if widget['layout'] == 'board' and not compatible and layout is None:
-            raise config.ConfigError('Choose a compatible layout before changing this source.')
         widget['source'] = picked['source']
         if layout is not None:
             widget['layout'] = layout
@@ -421,11 +432,16 @@ def submenu_editor(hub_id):
             append_sub(hub_id, label, action, icon)
 
 
-def widgets():
+def widgets(ident=None):
     slots = config.capacity()[1]
+    if ident:
+        entry_menu('widget', lambda doc: (doc['widgets'], ident), slots)
+        return
     while True:
         doc = view()
-        index = select('Widgets', entry_rows(doc['widgets'], slots, 'title') + ['Add widget'])
+        adapters = config.available_adapters()
+        states = {widget['id']: config.widget_state(widget, adapters) for widget in doc['widgets']}
+        index = select('Widgets', entry_rows(doc['widgets'], slots, 'title', states) + ['Add widget'])
         if index < 0:
             return
         if index < len(doc['widgets']):
@@ -458,25 +474,72 @@ def add_widget(slots):
 def id_of(args):
     ident = args.get('id', '')
     if not config.ID.fullmatch(ident):
-        raise ValueError('Use a Starlight hub id.')
+        raise ValueError('Use a Starlight id.')
     return ident
 
 
+def mark_hub(role, ident):
+    window = kodi.home()
+    kodi.publish(window, config.HUB, role)
+    kodi.publish(window, config.HUB_ID, ident)
+
+
+def go(hub_id, action):
+    """Open an action for a configured hub. Fixed pages keep their identity. A failed open restores the old one."""
+    if action['t'] == 'window' and action['w'] in config.FIXED_PAGES:
+        return config.activate(action)
+    window = kodi.home()
+    previous = window.getProperty(config.HUB), window.getProperty(config.HUB_ID)
+    mark_hub('custom', hub_id)
+    try:
+        config.activate(action)
+    except BaseException:
+        mark_hub(*previous)
+        raise
+
+
+def menu_item(label, icon):
+    item = xbmcgui.ListItem(label)
+    path = 'special://skin/media/icons/%s.png' % icon
+    item.setArt({'icon': path, 'thumb': path})
+    return item
+
+
 def open_hub(args):
-    config.activate(config.active_hub(id_of(args))['action'])
-
-
-def open_submenu(args):
+    """Open the hub action, or a native menu: the hub first, then the submenu entries."""
     ident = id_of(args)
     hub = config.active_hub(ident)
     if not hub['subs']:
-        notify('This hub has no submenu entries.')
+        return go(ident, hub['action'])
+    rows = [menu_item('Open ' + hub['label'], hub['icon'])] + [menu_item(sub['label'], sub['icon']) for sub in hub['subs']]
+    index = select(hub['label'], rows, details=True)
+    if index < 0:
+        return None
+    sub_id = hub['subs'][index - 1]['id'] if index else None
+    latest = config.active_hub(ident)
+    return go(ident, config.find(latest['subs'], sub_id)['action'] if sub_id else latest['action'])
+
+
+def focus():
+    """Mark the configured hub for a native page that opened directly. A valid custom hub and the
+    Settings identity stay."""
+    window = kodi.home()
+    role, current_id = window.getProperty(config.HUB), window.getProperty(config.HUB_ID)
+    if role not in ('', 'home', 'search', 'custom'):
         return
-    index = select(hub['label'], [sub['label'] for sub in hub['subs']])
-    if index >= 0:
-        sub_id = hub['subs'][index]['id']
-        current_hub = config.active_hub(ident)
-        config.activate(config.find(current_hub['subs'], sub_id)['action'])
+    try:
+        slots = config.capacity()[0]
+        doc = config.read()
+    except config.ConfigError:
+        return
+    if doc is None or config.skin_get(config.APPLIED) != str(doc['rev']):
+        return
+    shown = config.shown(doc['hubs'], slots)
+    if role == 'custom' and any(hub['id'] == current_id for hub in shown):
+        return
+    hub = config.hub_for(shown, xbmc.getInfoLabel('Container.FolderPath'))
+    if hub:
+        mark_hub('custom', hub['id'])
 
 
 # Pins
@@ -489,14 +552,6 @@ def subject(item):
         tag = item.getMusicInfoTag()
         kind, ident = tag.getMediaType(), tag.getDbId()
     return item.getPath(), item.isFolder(), item.getLabel().strip(), kind, ident
-
-
-def focused():
-    info = xbmc.getInfoLabel
-    ident = info('ListItem.DBID')
-    return (info('ListItem.FileNameAndPath') or info('ListItem.FolderPath'),
-            xbmc.getCondVisibility('ListItem.IsFolder'), info('ListItem.Label').strip(),
-            info('ListItem.DBType'), int(ident) if ident.isdigit() else 0)
 
 
 def folder_media(path):
@@ -528,7 +583,7 @@ def pin_to_hub(label, action):
 
 
 def pin_subject(path, folder, label, kind, ident):
-    config.require_skin()
+    config.require_batch()
     label = (label or 'Pinned item')[:60]
     if not folder:
         # A file or episode becomes a typed shortcut, never a directory source.
@@ -551,24 +606,32 @@ def pin_subject(path, folder, label, kind, ident):
 
 
 def pin(item):
-    guard(pin_subject, *subject(item))
+    try:
+        guard(pin_subject, *subject(item))
+    finally:
+        config.flush()
 
 
 def run(command, args):
     config.require_skin()
-    if set(args) - ({'id'} if command in ('config.open', 'config.submenu') else set()):
-        raise ValueError('This Starlight command takes no extra arguments.')
-    if command == 'config.repair':
-        repair()
-    elif command == 'config.hubs':
-        guard(hubs)
-    elif command == 'config.widgets':
-        guard(widgets)
-    elif command == 'config.pin':
-        guard(pin_subject, *focused())
-    elif command == 'config.open':
-        open_hub(args)
-    elif command == 'config.submenu':
-        open_submenu(args)
-    else:
+    if command not in COMMANDS:
         raise ValueError('Unknown Starlight command.')
+    if set(args) - set(COMMANDS[command]):
+        raise ValueError('This Starlight command takes no extra arguments.')
+    try:
+        if command == 'config.open':
+            open_hub(args)
+        elif command == 'config.focus':
+            focus()
+        else:
+            config.require_batch()
+            if command == 'config.repair':
+                config.repair()
+            elif command == 'config.reset':
+                reset()
+            elif command == 'config.hubs':
+                guard(hubs)
+            else:
+                guard(widgets, id_of(args) if args else None)
+    finally:
+        config.flush()

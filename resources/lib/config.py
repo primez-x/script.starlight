@@ -2,7 +2,7 @@
 
 The document lives in the native Skin.String Starlight.Config. The skin reads only the
 derived Hub.N.* and Home.Widget.N.* strings, and only while Starlight.Config.Applied
-equals the document revision.
+equals the document revision. Every publish is one native Skin.SetStrings batch.
 """
 from contextlib import contextmanager
 import json
@@ -20,6 +20,11 @@ from .kodi import RpcError, rpc
 CONFIG = 'Starlight.Config'
 APPLIED = 'Starlight.Config.Applied'
 REJECTED = 'Starlight.Config.Rejected'
+STATUS = 'Starlight.Config.Status'
+SKIN = 'skin.starlight'
+BATCH = 'System.HasCoreFeature(skinsettingsbatch)'
+HUB = 'Starlight.Hub'
+HUB_ID = 'Starlight.Hub.Id'
 ADAPTERS = 'plugin://skin.starlight/?source=adapters'
 LOCK_TIMEOUT = 10
 
@@ -57,7 +62,10 @@ WINDOWS = ('videos', 'music', 'tvchannels')
 SCHEMES = ('videodb', 'musicdb', 'library', 'plugin', 'pvr', 'special', 'favourites')
 SPECIAL = ('videoplaylists', 'musicplaylists', 'profile')
 HUB_FIELDS = ('Id', 'Label', 'Icon', 'HasSubs')
-WIDGET_FIELDS = ('Id', 'Title', 'Shape', 'Layout', 'Path', 'Target', 'FeaturePath', 'TilesPath', 'BoardMode')
+WIDGET_FIELDS = ('Id', 'Title', 'Shape', 'Layout', 'Path', 'Target', 'FeaturePath', 'TilesPath', 'BoardMode', 'State')
+# A change to one of these makes the skin choose different controls, so Home needs a reload.
+STRUCTURE = ('Layout', 'Shape', 'BoardMode', 'Target', 'State')
+FIXED_PAGES = ('home', 'search', 'settings')
 ID = re.compile(r'[a-z0-9]{1,16}')
 ICON = re.compile(r'[a-z0-9_]{1,32}')
 ADDON = re.compile(r'[A-Za-z0-9_.\-]{1,100}')
@@ -204,8 +212,14 @@ def icon_set(doc):
 # Skin boundary
 
 def require_skin():
-    if xbmc.getSkinDir() != 'skin.starlight':
+    if xbmc.getSkinDir() != SKIN:
         raise ConfigError('Open Starlight before changing Home.')
+
+
+def require_batch():
+    require_skin()
+    if not xbmc.getCondVisibility(BATCH):
+        raise ConfigError('Update Kodi to configure Starlight Home.')
 
 
 def skin_get(name):
@@ -217,22 +231,20 @@ def quote(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def skin_set(name, value):
-    require_skin()
-    if value:
-        xbmc.executebuiltin('Skin.SetString(' + name + ',' + quote(value) + ')', True)
-    else:
-        xbmc.executebuiltin('Skin.Reset(' + name + ')', True)
-    if skin_get(name) != value:
+def skin_set_many(values):
+    """Apply every value in one native mutation, then read each back. The native side checks the
+    owner and rejects the whole map for another skin. An empty value clears the string."""
+    require_batch()
+    if not values:
+        return
+    payload = json.dumps(values, separators=(',', ':'), ensure_ascii=True)
+    xbmc.executebuiltin('Skin.SetStrings(' + quote(SKIN) + ',' + quote(payload) + ')', True)
+    if any(skin_get(name) != value for name, value in values.items()):
         raise ConfigError('Kodi did not save the Starlight Home settings.')
 
 
 def dumps(doc):
     return json.dumps(doc, separators=(',', ':'), sort_keys=True, ensure_ascii=True)
-
-
-def rejected():
-    return skin_get(REJECTED)
 
 
 def slot_count(value):
@@ -288,6 +300,31 @@ def adapter_path(path):
     if urlsplit(valid_path(path)).netloc != 'skin.starlight':
         raise ConfigError('That path is not allowed.')
     return path
+
+
+def available_adapters():
+    """The registry for projection. A failed read means no adapter is known: every adapter widget
+    then projects as unavailable, and edits that do not touch sources still work."""
+    try:
+        return registry()
+    except ConfigError:
+        return {}
+
+
+def board_capable(source, adapters):
+    if source['kind'] == 'adapter':
+        adapter = adapters.get(source['id'])
+        return bool(adapter and adapter['feature'] and adapter['tiles'])
+    return xbmc.getCondVisibility('System.HasCoreFeature(contentoffset)')
+
+
+def widget_state(widget, adapters):
+    source = widget['source']
+    if source['kind'] == 'adapter' and source['id'] not in adapters:
+        return 'unavailable'
+    if widget['layout'] == 'board' and not board_capable(source, adapters):
+        return 'unsupported'
+    return 'ready'
 
 
 # Model
@@ -346,16 +383,20 @@ def new_id(entries):
 
 
 def widget_fields(widget, adapters):
+    """Slot fields. Unavailable and unsupported records keep their identity and project no paths."""
+    state = widget_state(widget, adapters)
+    fields = {'Id': widget['id'], 'Title': widget['title'], 'Shape': widget['shape'],
+              'Layout': widget['layout'], 'State': state}
+    if state != 'ready':
+        return fields
     source = widget['source']
     if source['kind'] == 'adapter':
-        adapter = adapters.get(source['id'])
-        if adapter is None:
-            raise ConfigError('A Starlight source is unavailable. Choose another source or hide that widget.')
-        path, target, feature, tiles, mode = adapter['path'], adapter['target'], adapter['feature'], adapter['tiles'], 'adapter'
+        adapter = adapters[source['id']]
+        fields.update(Path=adapter['path'], Target=adapter['target'], FeaturePath=adapter['feature'],
+                      TilesPath=adapter['tiles'], BoardMode='adapter')
     else:
-        path, target, feature, tiles, mode = source['path'], MEDIA[source['media']], '', '', 'native'
-    return dict(zip(WIDGET_FIELDS, (widget['id'], widget['title'], widget['shape'], widget['layout'],
-                                    path, target, feature, tiles, mode)))
+        fields.update(Path=source['path'], Target=MEDIA[source['media']], BoardMode='native')
+    return fields
 
 
 def derive(doc, adapters, hub_slots, widget_slots):
@@ -365,7 +406,7 @@ def derive(doc, adapters, hub_slots, widget_slots):
         keys_.update({'Hub.%d.%s' % (number, name): value for name, value in zip(HUB_FIELDS, values)})
     for number, widget in enumerate(shown(doc['widgets'], widget_slots), 1):
         fields = widget_fields(widget, adapters)
-        keys_.update({'Home.Widget.%d.%s' % (number, name): fields[name] for name in WIDGET_FIELDS})
+        keys_.update({'Home.Widget.%d.%s' % (number, name): fields.get(name, '') for name in WIDGET_FIELDS})
     return keys_
 
 
@@ -393,36 +434,62 @@ def locked():
         database.close()
 
 
-def publish(doc, adapters, slots, rewrite):
-    """Write the derived keys, then Applied. Applied stays empty until every key is read back."""
+_reload = False
+
+
+def mark_reload(structural):
+    """Remember that Home needs new controls. Over another window the skin rebuilds them when Home opens."""
+    global _reload
+    if structural and xbmc.getCondVisibility('Window.IsActive(home)'):
+        _reload = True
+
+
+def flush():
+    """Reload once after the command, while Starlight Home remains active."""
+    global _reload
+    if _reload:
+        _reload = False
+        if xbmc.getSkinDir() == SKIN and xbmc.getCondVisibility('Window.IsActive(home)'):
+            xbmc.executebuiltin('ReloadSkin()')
+
+
+def publish(doc, adapters, slots, rewrite, extra=None):
+    """Write every changed key in one native batch, Applied and Status included. Returns True when
+    Home needs new controls."""
     want = derive(doc, adapters, *slots)
-    changes = [(name, want.get(name, '')) for name in slot_keys(*slots) if skin_get(name) != want.get(name, '')]
-    if not rewrite and not changes and skin_get(APPLIED) == str(doc['rev']):
-        return False
-    if skin_get(APPLIED):
-        skin_set(APPLIED, '')
+    values = {name: want.get(name, '') for name in slot_keys(*slots)}
+    values.update({APPLIED: str(doc['rev']), STATUS: 'ready'})
+    values.update(dict.fromkeys(LEGACY.values(), ''))
+    values.update(extra or {})
     if rewrite:
-        skin_set(CONFIG, dumps(doc))
-    for name, value in changes:
-        skin_set(name, value)
-    skin_set(APPLIED, str(doc['rev']))
-    return any(name.startswith('Home.Widget.') and name.rsplit('.', 1)[1] in
-               ('Layout', 'Shape', 'BoardMode', 'Target') for name, value in changes)
+        values[CONFIG] = dumps(doc)
+    values = {name: value for name, value in values.items() if skin_get(name) != value}
+    structural = not skin_get(APPLIED) or any(
+        name.startswith('Home.Widget.') and name.rsplit('.', 1)[1] in STRUCTURE for name in values)
+    skin_set_many(values)
+    return structural
 
 
-def drop_legacy():
-    for name in LEGACY.values():
-        if skin_get(name):
-            skin_set(name, '')
+def widget_layouts(doc):
+    return {widget['id']: (widget['layout'], json.dumps(widget['source'], sort_keys=True)) for widget in doc['widgets']}
+
+
+def reject_new_boards(doc, before, adapters):
+    """A Board that already existed stays stored and projects as unsupported. A new one must work."""
+    for widget in doc['widgets']:
+        key = (widget['layout'], json.dumps(widget['source'], sort_keys=True))
+        if widget['layout'] == 'board' and before.get(widget['id']) != key and not board_capable(widget['source'], adapters):
+            raise ConfigError('Board needs a source with Board support. Choose Row or Hero.')
 
 
 def commit(edit):
     """Apply one stable-id edit to the latest document. Lookups and dialogs happen before this call."""
+    require_batch()
     slots = capacity()
-    adapters, names = registry(), set(icons())
+    adapters, names = available_adapters(), set(icons())
     with locked():
         doc = read() or default_config()
-        before = icon_set(doc)
+        before, boards = icon_set(doc), widget_layouts(doc)
         edit(doc)
         doc['rev'] += 1
         try:
@@ -431,38 +498,46 @@ def commit(edit):
             raise ConfigError('That change is not valid.') from error
         if not icon_set(doc) - before <= names:
             raise ConfigError('That icon is not in the skin.')
-        changed_structure = publish(doc, adapters, slots, True)
-        drop_legacy()
-    if changed_structure:
-        xbmc.executebuiltin('ReloadSkin()')
+        reject_new_boards(doc, boards, adapters)
+        structural = publish(doc, adapters, slots, True)
+    mark_reload(structural)
     return doc
 
 
-def repair(reset_raw=None):
-    """Build or rebuild the skin strings. A damaged document is kept and reported, never replaced,
-    unless reset_raw equals the stored text the user already saw."""
+def repair():
+    """Build or rebuild the skin strings. A damaged document is kept and reported, never replaced."""
+    require_batch()
     slots = capacity()
-    adapters = registry()
+    adapters = available_adapters()
     with locked():
-        raw, fresh = skin_get(CONFIG), False
-        if not raw or raw == reset_raw:
-            doc, fresh = default_config(), True
-            doc['rev'] = 1
-        else:
+        raw = skin_get(CONFIG)
+        if raw:
             try:
                 doc = parse(raw)
             except Malformed:
-                if skin_get(REJECTED) != raw:
-                    skin_set(REJECTED, raw)
-                if skin_get(APPLIED):
-                    skin_set(APPLIED, '')
-                return 'rejected'
-        first = not skin_get(APPLIED)
-        changed_structure = publish(doc, adapters, slots, fresh)
-        drop_legacy()
-    if (changed_structure and not fresh) or first and xbmc.getCondVisibility('Window.IsActive(home)'):
-        xbmc.executebuiltin('ReloadSkin()')
+                skin_set_many({name: value for name, value in {REJECTED: raw, APPLIED: '', STATUS: 'damaged'}.items()
+                               if skin_get(name) != value})
+                return 'damaged'
+        else:
+            doc = default_config()
+            doc['rev'] = 1
+        structural = publish(doc, adapters, slots, not raw)
+    mark_reload(structural)
     return 'ok'
+
+
+def reset(raw):
+    """Replace the damaged text the user confirmed with the defaults. The old text stays in Rejected."""
+    require_batch()
+    slots = capacity()
+    adapters = available_adapters()
+    with locked():
+        if skin_get(CONFIG) != raw:
+            raise ConfigError('The Home settings changed. Nothing was reset.')
+        doc = default_config()
+        doc['rev'] = 1
+        structural = publish(doc, adapters, slots, True, {REJECTED: raw})
+    mark_reload(structural)
 
 
 # Opening
@@ -496,7 +571,25 @@ def activate(action):
         xbmc.executebuiltin('ActivateWindow(' + PAGES[action['w']] + ')')
     elif kind == 'path':
         rpc('GUI.ActivateWindow', window=action['w'], parameters=[action['p'], 'return'])
+    elif kind == 'media' and 'p' in action:
+        rpc('Player.Open', item={'file': action['p']})
     elif kind == 'media':
-        rpc('Player.Open', item={'file': action['p']} if 'p' in action else {KINDS[action['k']][0]: action['i']})
+        rpc('Player.Open', item={KINDS[action['k']][0]: action['i']}, options={'resume': True})
     else:
         rpc('Addons.ExecuteAddon', addonid=action['i'])
+
+
+def hub_for(hubs, folder):
+    """The hub whose action covers the page in view: a Starlight page, or the longest matching folder.
+    Fixed pages keep their native identity."""
+    best, size = None, 0
+    for hub in hubs:
+        action = hub['action']
+        score = 0
+        if action['t'] == 'window' and action['w'] not in FIXED_PAGES:
+            score = 1 if xbmc.getCondVisibility('Window.IsActive(%s)' % PAGES[action['w']]) else 0
+        elif action['t'] == 'path' and folder.startswith(action['p']):
+            score = len(action['p']) + 1 if xbmc.getCondVisibility('Window.IsActive(%s)' % action['w']) else 0
+        if score > size:
+            best, size = hub, score
+    return best
