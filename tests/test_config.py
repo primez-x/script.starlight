@@ -499,13 +499,11 @@ class ModelTests(ConfigCase):
                 {'id': 'a1', 'label': 'Albums', 'icon': 'music',
                  'action': {'t': 'path', 'w': 'music', 'p': 'musicdb://albums/'}})
         self.config.commit(add)
-        self.assertEqual(self.w.skin('Hub.3.HasSubs'), 'true')
         self.config.commit(lambda doc: self.hub(doc, 'music').update(enabled=False))
         self.assertEqual(self.w.skin('Hub.3.Id'), 'discover')
         self.config.commit(lambda doc: self.hub(doc, 'music').update(enabled=True))
         music = self.hub(self.w.doc(), 'music')
         self.assertEqual(music['subs'][0]['id'], 'a1')
-        self.assertEqual(self.w.skin('Hub.3.HasSubs'), 'true')
 
     def test_unavailable_adapter_projects_a_slot_state_and_keeps_unrelated_edits(self):
         self.config.repair()
@@ -998,12 +996,10 @@ class HubEditorTests(ConfigCase):
         subs = self.hub(self.w.doc(), 'music')['subs']
         self.assertEqual([s['label'] for s in subs], ['Find'])
         self.assertEqual(subs[0]['action'], {'t': 'window', 'w': 'search'})
-        self.assertEqual(self.w.skin('Hub.3.HasSubs'), 'true')
         self.edit('Music', 'Submenu', 'Find', 'Name', inputs=['Look up'])
         self.assertEqual(self.hub(self.w.doc(), 'music')['subs'][0]['label'], 'Look up')
         self.edit('Music', 'Submenu', 'Look up', 'Remove', yes=[True])
         self.assertEqual(self.hub(self.w.doc(), 'music')['subs'], [])
-        self.assertEqual(self.w.skin('Hub.3.HasSubs'), '')
 
     def test_unlimited_submenu_entries(self):
         for number in range(30):

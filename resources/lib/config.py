@@ -61,7 +61,7 @@ MEDIA = {'video': 'videos', 'music': 'music', 'tv': 'tvchannels'}
 WINDOWS = ('videos', 'music', 'tvchannels')
 SCHEMES = ('videodb', 'musicdb', 'library', 'plugin', 'pvr', 'special', 'favourites')
 SPECIAL = ('videoplaylists', 'musicplaylists', 'profile')
-HUB_FIELDS = ('Id', 'Label', 'Icon', 'HasSubs')
+HUB_FIELDS = ('Id', 'Label', 'Icon')
 WIDGET_FIELDS = ('Id', 'Title', 'Shape', 'Layout', 'Path', 'Target', 'FeaturePath', 'TilesPath', 'BoardMode', 'State')
 # A change to one of these makes the skin choose different controls, so Home needs a reload.
 STRUCTURE = ('Layout', 'Shape', 'BoardMode', 'Target', 'State')
@@ -402,7 +402,7 @@ def widget_fields(widget, adapters):
 def derive(doc, adapters, hub_slots, widget_slots):
     keys_ = {}
     for number, hub in enumerate(shown(doc['hubs'], hub_slots), 1):
-        values = (hub['id'], hub['label'], hub['icon'], 'true' if hub['subs'] else '')
+        values = (hub['id'], hub['label'], hub['icon'])
         keys_.update({'Hub.%d.%s' % (number, name): value for name, value in zip(HUB_FIELDS, values)})
     for number, widget in enumerate(shown(doc['widgets'], widget_slots), 1):
         fields = widget_fields(widget, adapters)
