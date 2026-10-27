@@ -20,6 +20,9 @@ app, and unknown favourites accepted; adapters offered without Board support.
 Pins: file turned into a directory source; media without a validated identity; folder
 pinned with unknown media; no hub for a shortcut; context item shown outside Starlight.
 Dispatch: eager import of the config modules; unknown config argument.
+Projection: a changed widget structure survives without a skin reload; a reload
+precedes Applied or keeps the document lock; title and path edits cause needless reloads;
+a failed save reloads a partial layout; recovery leaves stale widget controls.
 """
 import importlib
 import json
@@ -1252,6 +1255,68 @@ class ReviewCorrectionsTests(ConfigCase):
         self.ui().run('config.open', {'id': 'movies'})
         self.assertEqual(self.w.skin('Hub.1.Label'), 'Movies')
         self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+
+class ProjectionReloadTests(ConfigCase):
+    def test_structural_widget_changes_reload_after_applied_and_lock_release(self):
+        self.config.repair()
+        original = self.w.builtin
+
+        def checked(command, wait=False):
+            if command == 'ReloadSkin()':
+                self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+                with self.config.locked():
+                    pass
+            original(command, wait)
+
+        sys.modules['xbmc'].executebuiltin = checked
+        changes = (
+            lambda doc: doc['widgets'][0].update(layout='hero'),
+            lambda doc: doc['widgets'][1].update(shape='square'),
+            lambda doc: doc['widgets'][1].update(source={'kind': 'native', 'path': 'musicdb://albums/', 'media': 'music'}),
+            lambda doc: doc['widgets'][1].update(source={'kind': 'native', 'path': 'pvr://channels/tv/', 'media': 'tv'}),
+            lambda doc: doc['widgets'][-1].update(enabled=False),
+            lambda doc: doc['widgets'][-1].update(enabled=True),
+        )
+        for edit in changes:
+            with self.subTest(edit=edit):
+                self.w.calls.clear()
+                self.config.commit(edit)
+                self.assertEqual(self.w.calls.count('ReloadSkin()'), 1)
+
+    def test_live_text_and_path_changes_keep_the_current_skin_loaded(self):
+        self.config.repair()
+        self.config.commit(lambda doc: doc['widgets'][1].update(
+            source={'kind': 'native', 'path': 'musicdb://albums/', 'media': 'music'}))
+        self.w.calls.clear()
+        self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.config.commit(lambda doc: doc['widgets'][1].update(title='Albums'))
+        self.config.commit(lambda doc: doc['widgets'][1]['source'].update(path='musicdb://artists/'))
+        self.assertNotIn('ReloadSkin()', self.w.calls)
+
+    def test_removing_the_last_widget_reloads_the_empty_home(self):
+        self.config.repair()
+        self.w.calls.clear()
+        self.config.commit(lambda doc: doc['widgets'].clear())
+        self.assertEqual(self.w.calls.count('ReloadSkin()'), 1)
+
+    def test_failed_projection_does_not_reload(self):
+        self.config.repair()
+        self.w.calls.clear()
+        self.w.drop.add('home.widget.1.layout')
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: doc['widgets'][0].update(layout='hero'))
+        self.assertNotIn('ReloadSkin()', self.w.calls)
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+
+    def test_repair_of_a_changed_structure_reloads_outside_home(self):
+        self.config.repair()
+        self.w.kodi.conditions.discard('Window.IsActive(home)')
+        self.w.put('Home.Widget.1.Layout', 'hero')
+        self.w.put('Starlight.Config.Applied', '')
+        self.w.calls.clear()
+        self.config.repair()
+        self.assertEqual(self.w.calls.count('ReloadSkin()'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

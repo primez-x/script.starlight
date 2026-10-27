@@ -398,7 +398,7 @@ def publish(doc, adapters, slots, rewrite):
     want = derive(doc, adapters, *slots)
     changes = [(name, want.get(name, '')) for name in slot_keys(*slots) if skin_get(name) != want.get(name, '')]
     if not rewrite and not changes and skin_get(APPLIED) == str(doc['rev']):
-        return
+        return False
     if skin_get(APPLIED):
         skin_set(APPLIED, '')
     if rewrite:
@@ -406,6 +406,8 @@ def publish(doc, adapters, slots, rewrite):
     for name, value in changes:
         skin_set(name, value)
     skin_set(APPLIED, str(doc['rev']))
+    return any(name.startswith('Home.Widget.') and name.rsplit('.', 1)[1] in
+               ('Layout', 'Shape', 'BoardMode', 'Target') for name, value in changes)
 
 
 def drop_legacy():
@@ -429,8 +431,10 @@ def commit(edit):
             raise ConfigError('That change is not valid.') from error
         if not icon_set(doc) - before <= names:
             raise ConfigError('That icon is not in the skin.')
-        publish(doc, adapters, slots, True)
+        changed_structure = publish(doc, adapters, slots, True)
         drop_legacy()
+    if changed_structure:
+        xbmc.executebuiltin('ReloadSkin()')
     return doc
 
 
@@ -454,9 +458,9 @@ def repair(reset_raw=None):
                     skin_set(APPLIED, '')
                 return 'rejected'
         first = not skin_get(APPLIED)
-        publish(doc, adapters, slots, fresh)
+        changed_structure = publish(doc, adapters, slots, fresh)
         drop_legacy()
-    if first and xbmc.getCondVisibility('Window.IsActive(home)'):
+    if (changed_structure and not fresh) or first and xbmc.getCondVisibility('Window.IsActive(home)'):
         xbmc.executebuiltin('ReloadSkin()')
     return 'ok'
 
