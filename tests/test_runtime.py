@@ -10,6 +10,10 @@ missing pagination; unavailable providers; stale requests; invalid playback IDs;
 empty query; malformed input; unsupported commands; unbounded control IDs;
 live query whitespace loss; delayed query overwrite; relay music metadata loss;
 old music queue resumes after Search playback; wrong playlist position;
+stale delayed start overwrites a token; stale late stage replaces newer results;
+old cleanup clears newer Busy; page closes before helper start; debounce abort;
+partial provider failure; missing or invalid request/flags cause side effects;
+terminal helper errors; response row limits hide actual counts;
 relay content probes; provider resolution bypass; invalid input clears a queue.
 """
 import importlib
@@ -280,19 +284,6 @@ class SearchTests(RuntimeCase):
         self.assertIn('music', errors)
         self.assertFalse(any(c['method'] == 'Files.GetDirectory' for c in self.kodi.calls))
 
-    def test_script_populates_controls_and_empty_query_clears(self):
-        search = self.module('search')
-        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': {'movies': [
-            {'movieid': 5, 'title': 'Dune', 'playcount': 0}], 'limits': {'total': 1, 'end': 1}}}
-        search.run({'query': 'dune', 'window': '11101', 'control': '510', 'source': 'movies'})
-        control = self.kodi.window(11101).getControl(510)
-        self.assertEqual([row.label for row in control.items], ['Dune'])
-        self.assertEqual(control.items[0].getProperty('Starlight.Search.Shape'), 'poster')
-        self.assertEqual(self.home.getProperty('Starlight.Search.Count.movies'), '1')
-        search.run({'query': '', 'window': '11101', 'control': '510'})
-        self.assertFalse(control.items)
-        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), '')
-
     def test_selection_reads_native_record_with_an_empty_wrapper(self):
         self.kodi.responses['Player.Open'] = {'result': 'OK'}
         record = self.record('Dune song', kind='song', ident=27)
@@ -309,23 +300,14 @@ class SearchTests(RuntimeCase):
         self.assertFalse(self.kodi.builtins)
         self.assertFalse(self.home.getProperty('Starlight.Search.Recent'))
 
-    def test_newer_request_prevents_stale_results(self):
+    def test_invalid_selection_window_and_control_rejected_before_actions(self):
         search = self.module('search')
-        def respond(params):
-            self.home.setProperty('Starlight.Search.Request', 'newer')
-            return {'result': {'movies': [{'movieid': 1, 'title': 'Old'}]}}
-        self.kodi.responses['VideoLibrary.GetMovies'] = respond
-        search.run({'query': 'old', 'window': '11101', 'control': '510'})
-        self.assertFalse(self.kodi.window(11101).getControl(510).items)
-        self.assertEqual(self.home.getProperty('Starlight.Search.Request'), 'newer')
-        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), 'true')
-
-    def test_invalid_window_control_and_source_rejected_before_queries(self):
-        search = self.module('search')
-        for args in ({'window': '-1'}, {'control': '0'}, {'source': 'evil'}):
-            with self.assertRaises(ValueError):
-                search.run({'query': 'dune', **args})
+        for args in ({'window': '-1'}, {'control': '0'}, {'window': '100000'},
+                     {'control': '100000'}, {'source': 'movies'}, {'rows': 'top:510'}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                search.select(args)
         self.assertFalse(self.kodi.calls)
+        self.assertFalse(self.kodi.builtins)
 
     def test_invalid_library_id_cannot_play(self):
         with self.assertRaises(ValueError):
@@ -461,15 +443,17 @@ class ProviderContractTests(RuntimeCase):
             with self.assertRaises(ValueError):
                 search.provider_record({'file': path, 'label': 'Dune'}, 'plex', 'movie')
 
-    def test_multi_row_render_and_selection_use_real_ranked_records(self):
+    def test_staged_song_record_drives_native_selection(self):
         search = self.module('search')
+        self.home.setProperty('Starlight.Search.Query', 'dune')
+        self.home.setProperty('Starlight.Search.Request', '100.1')
         self.kodi.responses['AudioLibrary.GetSongs'] = {'result': {'songs': [
             {'songid': 5, 'title': 'Dune song', 'artist': ['Artist']}], 'limits': {'end': 1, 'total': 1}}}
-        search.run({'query': 'dune', 'rows': 'top:510|music:511'})
-        self.assertEqual(self.kodi.window(11101).getControl(510).items[0].label, 'Dune song')
+        search.run({'request': '100.1'})
+        response = json.loads(self.home.getProperty('Starlight.Search.Response.100.1'))
+        record = response['rows']['music'][0]
         self.kodi.responses['Player.Open'] = {'result': 'OK'}
-        native = self.kodi.window(11101).getControl(511).items[0]
-        self.kodi.labels['Container(511).ListItem.Property(Starlight.Search.Record)'] = native.getProperty('Starlight.Search.Record')
+        self.kodi.labels['Container(511).ListItem.Property(Starlight.Search.Record)'] = json.dumps(record)
         search.select({'window': '11101', 'control': '511'})
         self.assertEqual(self.kodi.calls[-1]['method'], 'Player.Open')
         self.assertEqual(self.kodi.calls[-1]['params'], {'item': {'songid': 5}})
@@ -487,54 +471,230 @@ class BoundaryTests(RuntimeCase):
                 actions.run(command, args)
         self.assertFalse(self.kodi.builtins)
 
-    def test_existing_results_remain_visible_until_new_native_results_arrive(self):
-        search = self.module('search')
-        item = search.list_item({'id': '8', 'type': 'song', 'source': 'library', 'title': 'Old result'})
-        self.kodi.window(11101).getControl(510).addItems([item])
-        def respond(params):
-            self.assertEqual(self.kodi.window(11101).getControl(510).items[0].label, 'Old result')
-            return {'result': {'movies': [], 'limits': {'end': 0, 'total': 0}}}
-        self.kodi.responses['VideoLibrary.GetMovies'] = respond
-        search.run({'query': 'new'})
-        self.assertFalse(self.kodi.window(11101).getControl(510).items)
-
-    def test_query_property_change_rejects_old_publication(self):
-        search = self.module('search')
-        def respond(params):
-            self.home.setProperty('Starlight.Search.Query', 'newer text')
-            return {'result': {'movies': [{'movieid': 1, 'title': 'Old'}]}}
-        self.kodi.responses['VideoLibrary.GetMovies'] = respond
-        search.run({'query': 'old'})
-        self.assertFalse(self.kodi.window(11101).getControl(510).items)
-        self.assertEqual(self.home.getProperty('Starlight.Search.Query'), 'newer text')
-        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), '')
-
-    def test_live_query_keeps_spaces_while_search_uses_normalized_words(self):
-        self.home.setProperty('Starlight.Search.Query', 'star ')
-        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': {'movies': [
-            {'movieid': 5, 'title': 'Star Wars'}], 'limits': {'total': 1, 'end': 1}}}
-        self.module('search').run({'window': '11101', 'control': '510'})
-        self.assertEqual(self.home.getProperty('Starlight.Search.Query'), 'star ')
-        self.assertEqual(self.home.getProperty('Starlight.Search.Busy'), '')
-        self.assertEqual([row.label for row in self.kodi.window(11101).getControl(510).items], ['Star Wars'])
-
-    def test_delayed_search_cannot_replace_newer_live_query(self):
-        self.home.setProperty('Starlight.Search.Query', 'star')
-        original = self.home.setProperty
-        def publish(name, value):
-            original(name, value)
-            if name == 'Starlight.Search.Request':
-                original('Starlight.Search.Query', 'star wars')
-        self.home.setProperty = publish
-        self.module('search').run({'window': '11101', 'control': '510'})
-        self.assertEqual(self.home.getProperty('Starlight.Search.Query'), 'star wars')
-        self.assertFalse(self.kodi.window(11101).getControl(510).items)
-
     def test_spotify_song_route_requires_valid_queue_fields(self):
         search = self.module('search')
         for tail in ('', '&ms=bad&position=0&list=x', '&ms=1000&position=-1&list=x'):
             with self.assertRaises(ValueError):
                 search.provider_record({'label': 'Song', 'file': 'plugin://plugin.audio.spotifykodiconnect/?action=play_in_queue&track=0123456789ABCDEFGHIJKL' + tail}, 'spotify', 'song')
+
+
+class SearchResponseTests(RuntimeCase):
+    def prepare(self, query='dune', request='100.1'):
+        self.search = self.module('search')
+        for method in ('VideoLibrary.GetMovies', 'VideoLibrary.GetTVShows',
+                       'VideoLibrary.GetEpisodes', 'AudioLibrary.GetSongs',
+                       'AudioLibrary.GetAlbums', 'AudioLibrary.GetArtists',
+                       'VideoLibrary.GetMovieSets', 'VideoLibrary.GetGenres',
+                       'AudioLibrary.GetGenres'):
+            self.kodi.responses[method] = {'result': {}}
+        self.home.setProperty('Starlight.Search.Query', query)
+        self.home.setProperty('Starlight.Search.Request', request)
+        self.home.setProperty('Starlight.Search.Busy', 'true')
+        self.home.setProperty('Starlight.Search.Results', 'old results')
+        self.home.setProperty('Starlight.Search.Errors', 'old errors')
+        self.home.setProperty('Starlight.Search.Count.movies', '9')
+        self.live = dict(self.home.props)
+        self.stages = []
+        original = self.home.setProperty
+        def stage(name, value):
+            original(name, value)
+            if name.startswith('Starlight.Search.Response.'):
+                self.stages.append((name, json.loads(value)))
+            else:
+                self.fail('Helper wrote live state: ' + name)
+        self.home.setProperty = stage
+        return self.search
+
+    def response(self, request='100.1'):
+        return json.loads(self.home.getProperty('Starlight.Search.Response.' + request))
+
+    def assert_live_unchanged(self):
+        self.assertEqual({key: value for key, value in self.home.props.items()
+                          if not key.startswith('Starlight.Search.Response.')}, self.live)
+        self.assertFalse(self.kodi.window(11101).controls)
+
+    def test_stages_partial_then_terminal_without_live_state_or_control_writes(self):
+        search = self.prepare()
+        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': {'movies': [
+            {'movieid': 5, 'title': 'Dune'}]}}
+        search.run({'request': '100.1', 'spotify': 'false', 'plex': 'false'})
+        self.assertEqual([stage['done'] for name, stage in self.stages], [False, True])
+        response = self.response()
+        self.assertEqual(set(response), {'rows', 'counts', 'errors', 'done'})
+        self.assertEqual(set(response['rows']), set(search.ROWS))
+        self.assertEqual(set(response['counts']), set(search.ROWS))
+        self.assertEqual(response['rows']['movies'][0]['title'], 'Dune')
+        self.assertEqual(response['counts']['movies'], 1)
+        self.assertEqual(response['errors'], [])
+        self.assert_live_unchanged()
+
+    def test_rows_are_limited_but_counts_include_all_ranked_matches(self):
+        search = self.prepare()
+        self.kodi.responses['VideoLibrary.GetMovies'] = lambda params: {'result': {
+            'movies': [] if params['properties'] == ['cast'] else [
+                {'movieid': number, 'title': 'Dune ' + str(number)} for number in range(1, 126)]}}
+        search.run({'request': '100.1'})
+        response = self.response()
+        self.assertEqual((len(response['rows']['top']), len(response['rows']['movies'])), (20, 100))
+        self.assertEqual((response['counts']['top'], response['counts']['movies']), (125, 125))
+        self.assert_live_unchanged()
+
+    def test_empty_query_stages_one_terminal_empty_response_without_queries(self):
+        search = self.prepare(query='  ')
+        search.run({'request': '100.1'})
+        self.assertEqual(len(self.stages), 1)
+        response = self.response()
+        self.assertTrue(response['done'])
+        self.assertTrue(all(rows == [] for rows in response['rows'].values()))
+        self.assertTrue(all(count == 0 for count in response['counts'].values()))
+        self.assertFalse(self.kodi.calls)
+        self.assert_live_unchanged()
+
+    def test_delayed_start_cannot_replace_newer_request_or_response(self):
+        search = self.prepare(request='100.2')
+        self.home.props['Starlight.Search.Response.100.2'] = 'newer response'
+        search.run({'request': '100.1'})
+        self.assertFalse(self.kodi.calls)
+        self.assertFalse(self.stages)
+        self.assertEqual(self.home.getProperty('Starlight.Search.Response.100.2'), 'newer response')
+        self.assert_live_unchanged()
+
+    def test_page_close_before_start_does_not_query_or_stage(self):
+        search = self.prepare(request='')
+        search.run({'request': '100.1'})
+        self.assertFalse(self.kodi.calls)
+        self.assertFalse(self.stages)
+        self.assert_live_unchanged()
+
+    def test_abort_during_debounce_clears_only_own_response(self):
+        search = self.prepare()
+        self.home.props['Starlight.Search.Response.100.1'] = 'old partial'
+        self.home.props['Starlight.Search.Response.100.2'] = 'newer response'
+        search.xbmc.Monitor = lambda: type('Monitor', (), {'waitForAbort': lambda monitor, delay: True})()
+        search.run({'request': '100.1'})
+        self.assertFalse(self.kodi.calls)
+        self.assertFalse(self.home.getProperty('Starlight.Search.Response.100.1'))
+        self.assertEqual(self.home.getProperty('Starlight.Search.Response.100.2'), 'newer response')
+        self.assert_live_unchanged()
+
+    def test_query_change_discards_old_worker_without_clearing_busy(self):
+        search = self.prepare(query='old')
+        def respond(params):
+            self.home.props['Starlight.Search.Query'] = 'new query'
+            return {'result': {'movies': [{'movieid': 1, 'title': 'Old'}]}}
+        self.kodi.responses['VideoLibrary.GetMovies'] = respond
+        search.run({'request': '100.1'})
+        self.live['Starlight.Search.Query'] = 'new query'
+        self.assertFalse(self.home.getProperty('Starlight.Search.Response.100.1'))
+        self.assert_live_unchanged()
+
+    def test_raw_query_spaces_remain_part_of_request_identity(self):
+        search = self.prepare(query=' star ')
+        def respond(params):
+            self.assertEqual(params['filter']['value'], 'star')
+            return {'result': {'movies': [{'movieid': 1, 'title': 'Star Wars'}]}}
+        self.kodi.responses['VideoLibrary.GetMovies'] = respond
+        search.run({'request': '100.1'})
+        self.assertEqual(self.response()['rows']['movies'][0]['title'], 'Star Wars')
+        self.assert_live_unchanged()
+
+    def test_whitespace_only_query_change_cancels_old_worker(self):
+        search = self.prepare(query='star ')
+        def respond(params):
+            self.home.props['Starlight.Search.Query'] = 'star'
+            return {'result': {'movies': [{'movieid': 1, 'title': 'Star Wars'}]}}
+        self.kodi.responses['VideoLibrary.GetMovies'] = respond
+        search.run({'request': '100.1'})
+        self.assertFalse(self.home.getProperty('Starlight.Search.Response.100.1'))
+        self.live['Starlight.Search.Query'] = 'star'
+        self.assert_live_unchanged()
+
+    def test_late_stage_can_write_only_old_slot_and_cleanup_preserves_newer_slot(self):
+        search = self.prepare()
+        original = self.home.setProperty
+        def supersede(name, value):
+            if name == 'Starlight.Search.Response.100.1':
+                self.home.props['Starlight.Search.Request'] = '100.2'
+                self.home.props['Starlight.Search.Response.100.2'] = 'newer response'
+            original(name, value)
+        self.home.setProperty = supersede
+        search.run({'request': '100.1'})
+        self.live['Starlight.Search.Request'] = '100.2'
+        self.assertFalse(self.home.getProperty('Starlight.Search.Response.100.1'))
+        self.assertEqual(self.home.getProperty('Starlight.Search.Response.100.2'), 'newer response')
+        self.assert_live_unchanged()
+
+    def test_provider_failure_keeps_library_partial_then_stages_terminal_error(self):
+        search = self.prepare()
+        self.kodi.conditions.update({'System.HasAddon(plugin.audio.spotifykodiconnect)',
+                                     'System.HasAddon(plugin.video.plexkodiconnect)'})
+        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': {'movies': [
+            {'movieid': 5, 'title': 'Dune'}]}}
+        def provider(params):
+            self.assertFalse(self.stages[0][1]['done'])
+            self.assertEqual(self.stages[0][1]['rows']['movies'][0]['title'], 'Dune')
+            if 'plexkodiconnect' in params['directory']:
+                return {'result': {'files': [{'title': 'Dune online', 'type': 'movie',
+                    'file': 'plugin://plugin.video.plexkodiconnect/starlight/item?rating_key=5'}]}}
+            return {'error': {'code': -1}}
+        self.kodi.responses['Files.GetDirectory'] = provider
+        search.run({'request': '100.1', 'spotify': 'true', 'plex': 'true'})
+        response = self.response()
+        self.assertTrue(response['done'])
+        self.assertEqual(response['errors'], ['spotify'])
+        self.assertEqual(response['rows']['plex'][0]['title'], 'Dune online')
+        self.assertEqual(response['counts']['movies'], 1)
+        self.assert_live_unchanged()
+
+    def test_unexpected_worker_error_stages_terminal_helper_error_before_propagation(self):
+        search = self.prepare()
+        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': []}
+        with self.assertRaises(AttributeError):
+            search.run({'request': '100.1'})
+        response = self.response()
+        self.assertTrue(response['done'])
+        self.assertEqual(response['errors'], ['helper'])
+        self.assert_live_unchanged()
+
+    def test_oversized_current_query_stages_terminal_helper_error(self):
+        search = self.prepare(query='d' * 257)
+        with self.assertRaisesRegex(ValueError, 'at most 256'):
+            search.run({'request': '100.1'})
+        response = self.response()
+        self.assertTrue(response['done'])
+        self.assertEqual(response['errors'], ['helper'])
+        self.assertFalse(self.kodi.calls)
+        self.assert_live_unchanged()
+
+    def test_stale_start_clears_only_own_existing_response_slot(self):
+        search = self.prepare(request='100.2')
+        self.home.props['Starlight.Search.Response.100.1'] = 'old partial'
+        self.home.props['Starlight.Search.Response.100.2'] = 'newer response'
+        search.run({'request': '100.1'})
+        self.assertFalse(self.home.getProperty('Starlight.Search.Response.100.1'))
+        self.assertEqual(self.home.getProperty('Starlight.Search.Response.100.2'), 'newer response')
+        self.assertFalse(self.kodi.calls)
+        self.assert_live_unchanged()
+
+    def test_invalid_arguments_fail_before_any_side_effect(self):
+        search = self.prepare()
+        invalid = [{}, {'request': ''}, {'request': '100'}, {'request': '100.0'},
+                   {'request': '100.01'}, {'request': '100.-1'}, {'request': '1.1\n'},
+                   {'request': 'a.1'}, {'request': '1.' + '1' * 63},
+                   {'request': None}, {'request': 10},
+                   {'request': '100.1', 'spotify': 'TRUE'},
+                   {'request': '100.1', 'plex': True},
+                   {'request': '100.1', 'query': 'dune'},
+                   {'request': '100.1', 'window': '11101'},
+                   {'request': '100.1', 'control': '510'},
+                   {'request': '100.1', 'source': 'movies'},
+                   {'request': '100.1', 'rows': 'top:510'}]
+        for args in invalid:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                search.run(args)
+        self.assertFalse(self.kodi.calls)
+        self.assertFalse(self.stages)
+        self.assert_live_unchanged()
 
 
 class SpotifyPageTests(RuntimeCase):

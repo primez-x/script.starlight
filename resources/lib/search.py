@@ -1,7 +1,6 @@
 """Merge native library matches with separate optional provider rows."""
 import json
 import re
-import uuid
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import xbmc
@@ -228,20 +227,7 @@ def target(args):
     control = positive_id(args.get('control', '510'))
     if window > 99999 or control > 99999:
         raise ValueError('The window or control ID exceeds the supported range.')
-    source = args.get('source', 'top')
-    if source not in ROWS:
-        raise ValueError('Unknown search source.')
-    mapping = {source: control}
-    if args.get('rows'):
-        mapping = {}
-        for value in args['rows'].split('|'):
-            name, separator, number = value.partition(':')
-            if not separator or name not in ROWS or name in mapping:
-                raise ValueError('Use unique source:control pairs for rows.')
-            mapping[name] = positive_id(number)
-        if len(set(mapping.values())) != len(mapping) or any(value > 99999 for value in mapping.values()):
-            raise ValueError('Search rows require unique control IDs below 100000.')
-    return xbmcgui.Window(window), mapping
+    return xbmcgui.Window(window), control
 
 
 def list_item(record):
@@ -272,69 +258,67 @@ def list_item(record):
     return item
 
 
-def render(rows, window, mapping):
-    for name, number in mapping.items():
-        control = window.getControl(number)
-        control.reset()
-        control.addItems([list_item(record) for record in rows[name][:20 if name == 'top' else 100]])
-
-
-def store(rows, errors, window, mapping):
-    win = home()
-    limited = {name: records[:20 if name == 'top' else 100] for name, records in rows.items()}
-    publish(win, PREFIX + 'Results', json.dumps(limited, ensure_ascii=False, sort_keys=True))
-    publish(win, PREFIX + 'Errors', ','.join(sorted(errors)))
-    for name, records in rows.items():
-        publish(win, PREFIX + 'Count.' + name, len(records))
-    render(rows, window, mapping)
-
-
 def run(args):
-    allowed = {'query', 'window', 'control', 'source', 'rows', 'spotify', 'plex'}
-    if set(args) - allowed:
+    if set(args) - {'request', 'spotify', 'plex'}:
         raise ValueError('Unknown search argument.')
-    window, mapping = target(args)
-    raw_query = args.get('query', home().getProperty(PREFIX + 'Query'))
-    query = raw_query.strip()
-    if len(raw_query) > 256:
-        raise ValueError('Search queries must contain at most 256 characters.')
+    token = args.get('request')
+    if (not isinstance(token, str) or len(token) > 64
+            or not re.fullmatch(r'[0-9]+\.[1-9][0-9]*', token)):
+        raise ValueError('A valid search request token is required.')
     for flag in ('spotify', 'plex'):
         if flag in args and args[flag] not in ('true', 'false'):
             raise ValueError('Search provider flags accept true or false.')
-    token = uuid.uuid4().hex
     win = home()
-    publish(win, PREFIX + 'Request', token)
-    if 'query' in args:
-        publish(win, PREFIX + 'Query', raw_query)
-    publish(win, PREFIX + 'Busy', 'true' if words(query) else '')
+    raw_query = win.getProperty(PREFIX + 'Query')
+    query = raw_query.strip()
     current = lambda: (win.getProperty(PREFIX + 'Request') == token
                        and win.getProperty(PREFIX + 'Query') == raw_query)
+    response = PREFIX + 'Response.' + token
+    rows, errors = rank('', []), set()
+    complete = False
+
+    def stage(done):
+        if not current():
+            return False
+        payload = {
+            'rows': {name: rows[name][:20 if name == 'top' else 100] for name in ROWS},
+            'counts': {name: len(rows[name]) for name in ROWS},
+            'errors': sorted(errors), 'done': done,
+        }
+        publish(win, response, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return current()
+
     try:
-        if not words(query):
-            store(rank('', []), set(), window, mapping)
+        if not current():
             return
-        # Keep visible results during rapid input and cancel superseded work.
+        if len(raw_query) > 256:
+            raise ValueError('Search queries must contain at most 256 characters.')
+        if not words(query):
+            complete = stage(True)
+            return
+        # The skin owns live state. Every worker writes only a generation slot.
         if xbmc.Monitor().waitForAbort(.15) or not current():
             return
         records, errors = collect(query, False, False, current)
         if not current():
             return
-        store(rank(query, records), errors, window, mapping)
+        rows = rank(query, records)
+        if not stage(False):
+            return
         more, failed = collect_providers(query, args.get('spotify', 'true') == 'true',
                                         args.get('plex', 'false') == 'true', current)
-        if current() and (more or failed):
-            store(rank(query, records + more), errors | failed, window, mapping)
+        if current():
+            rows = rank(query, records + more)
+            errors |= failed
+            complete = stage(True)
+    except Exception:
+        # A terminal error lets the owner finish the current Busy state.
+        errors.add('helper')
+        complete = stage(True)
+        raise
     finally:
-        if win.getProperty(PREFIX + 'Request') == token:
-            publish(win, PREFIX + 'Busy', '')
-
-
-def render_saved(args):
-    if set(args) - {'window', 'control', 'source', 'rows'}:
-        raise ValueError('Unknown render argument.')
-    window, mapping = target(args)
-    rows = json.loads(home().getProperty(PREFIX + 'Results') or '{}')
-    render({name: rows.get(name, []) for name in ROWS}, window, mapping)
+        if not complete or not current():
+            win.clearProperty(response)
 
 
 def native_info(record):
@@ -431,8 +415,7 @@ def activate(record):
 def select(args):
     if set(args) - {'window', 'control'}:
         raise ValueError('Unknown selection argument.')
-    window, mapping = target(args)
-    control = next(iter(mapping.values()))
+    window, control = target(args)
     raw = xbmc.getInfoLabel(f'Container({control}).ListItem.Property({PREFIX}Record)')
     if not raw:
         return

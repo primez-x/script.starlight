@@ -8,6 +8,8 @@
 - Keep provider credentials inside the provider add-ons.
 - Keep queue ownership with Kodi and the music provider.
 - Keep hub settings in native skin strings and booleans.
+- Search accepts a required request token plus optional Spotify and Plex flags. The skin owns Query, Request, Busy, and visible results.
+- Search workers stage rows, total counts, errors, and done in `Starlight.Search.Response.<request>`. Clear only the superseded worker response slot.
 - License: GPL-2.0-or-later (`LICENSE.txt`).
 
 ## Verify

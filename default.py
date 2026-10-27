@@ -20,8 +20,7 @@ def dispatch(argv):
         args[key] = value
     if command in actions.COMMANDS:
         return actions.run(command, args)
-    handler = {'search': search.run, 'search.render': search.render_saved,
-               'search.select': search.select}.get(command)
+    handler = {'search': search.run, 'search.select': search.select}.get(command)
     if handler is None:
         raise ValueError('Unknown Starlight command.')
     return handler(args)
