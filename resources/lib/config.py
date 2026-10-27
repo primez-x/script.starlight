@@ -213,7 +213,7 @@ def skin_get(name):
 
 
 def quote(value):
-    # Same escaping as Kodi's StringUtils::Paramify; SplitParams reverses it.
+    # Kodi SplitParams reverses the escapes from StringUtils::Paramify.
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
