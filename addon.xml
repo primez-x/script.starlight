@@ -23,6 +23,8 @@ Configure hubs, icons, actions, submenus, and Home widgets. Choose sources, shap
 Require a Kodi build with the skinsettingsbatch feature. Older builds show an update message and keep the saved settings.
 Open a hub that has submenu entries from a menu that lists the hub first. Back from a hub root returns to Home.
 Show an unavailable or unsupported widget source on the affected slot and keep the saved widget.
+Read the Starlight sources from the skin configuration file. Repair Home settings each time Home opens, so an installed, disabled, or removed source add-on updates the affected widgets.
+Keep the Home page from reloading after a hub opens another page. Choose icons from a list that shows each icon.
 
 v1.0.1
 Keep Search responses separate by request so delayed workers cannot replace current results or Busy state. Keep Spotify song titles, artists, albums, durations, and artwork during Search playback.

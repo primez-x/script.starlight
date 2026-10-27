@@ -25,7 +25,7 @@ SKIN = 'skin.starlight'
 BATCH = 'System.HasCoreFeature(skinsettingsbatch)'
 HUB = 'Starlight.Hub'
 HUB_ID = 'Starlight.Hub.Id'
-ADAPTERS = 'plugin://skin.starlight/?source=adapters'
+MANIFEST = 'special://skin/resources/configuration.json'
 LOCK_TIMEOUT = 10
 
 # Defaults live only here: id, localized string, fallback text, icon, action or shape and layout.
@@ -59,6 +59,9 @@ SHAPES = ('poster', 'landscape', 'square')
 LAYOUTS = ('row', 'board', 'hero')
 MEDIA = {'video': 'videos', 'music': 'music', 'tv': 'tvchannels'}
 WINDOWS = ('videos', 'music', 'tvchannels')
+# Native Live TV and Radio pages (WindowTranslator.cpp). The tvchannels window token and the Live TV page cover every one of these pages.
+PVR = ('tvchannels', 'tvguide', 'tvrecordings', 'tvtimers', 'tvtimerrules', 'tvsearch',
+       'radiochannels', 'radioguide', 'radiorecordings', 'radiotimers', 'radiotimerrules', 'radiosearch')
 SCHEMES = ('videodb', 'musicdb', 'library', 'plugin', 'pvr', 'special', 'favourites')
 SPECIAL = ('videoplaylists', 'musicplaylists', 'profile')
 HUB_FIELDS = ('Id', 'Label', 'Icon')
@@ -69,6 +72,7 @@ FIXED_PAGES = ('home', 'search', 'settings')
 ID = re.compile(r'[a-z0-9]{1,16}')
 ICON = re.compile(r'[a-z0-9_]{1,32}')
 ADDON = re.compile(r'[A-Za-z0-9_.\-]{1,100}')
+ADAPTER_FIELDS = ('id', 'label', 'label_prefix', 'requires', 'target', 'path', 'feature', 'tiles')
 CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 
 
@@ -251,64 +255,88 @@ def slot_count(value):
     return type(value) is int and 0 < value < 100
 
 
-def capacity():
-    require_skin()
-    path = Path(xbmcvfs.translatePath('special://skin/resources/configuration.json'))
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if data['v'] != 1 or not slot_count(data['hub_slots']) or not slot_count(data['widget_slots']):
-            raise ValueError
-        return data['hub_slots'], data['widget_slots']
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise ConfigError('Starlight Home is not the active skin, or the skin capacity file is bad.') from error
-
-
-def icons():
-    folder = xbmcvfs.translatePath('special://skin/media/icons/')
-    names = (name[:-4] for name in xbmcvfs.listdir(folder)[1] if name.endswith('.png'))
-    return sorted(name for name in names if ICON.fullmatch(name))
-
-
-def registry():
-    """Starlight adapters by id. Read outside the lock: the skin plugin does the work."""
-    try:
-        rows = rpc('Files.GetDirectory', directory=ADAPTERS, media='files',
-                   properties=['title', 'customproperties']).get('files', [])
-    except RpcError as error:
-        raise ConfigError('Starlight sources are unavailable.') from error
-    adapters = {}
-    for row in rows:
-        properties = {str(name).casefold(): value for name, value in (row.get('customproperties') or {}).items()}
-        try:
-            ident = properties['starlight.adapter']
-            if not ID.fullmatch(ident) or properties['starlight.target'] not in MEDIA.values():
-                continue
-            entry = {'label': row.get('label') or ident, 'path': adapter_path(properties['starlight.path']),
-                     'target': properties['starlight.target'], 'feature': '', 'tiles': ''}
-        except (KeyError, TypeError, ConfigError):
-            continue
-        try:
-            entry['feature'] = adapter_path(properties['starlight.featurepath'])
-            entry['tiles'] = adapter_path(properties['starlight.tilespath'])
-        except (KeyError, TypeError, ConfigError):
-            pass
-        adapters[ident] = entry
-    return adapters
-
-
 def adapter_path(path):
     if urlsplit(valid_path(path)).netloc != 'skin.starlight':
         raise ConfigError('That path is not allowed.')
     return path
 
 
-def available_adapters():
-    """The registry for projection. A failed read means no adapter is known: every adapter widget
-    then projects as unavailable, and edits that do not touch sources still work."""
+def manifest_error(reason):
+    return ConfigError('The skin file configuration.json is not valid: %s.' % reason)
+
+
+def string_id(value, floor):
+    return type(value) is int and value >= floor
+
+
+def manifest_adapter(row, seen):
+    if not isinstance(row, dict) or set(row) != set(ADAPTER_FIELDS):
+        raise manifest_error('an adapter has unexpected fields')
+    ident = row['id']
+    if not isinstance(ident, str) or not ID.fullmatch(ident) or ident in seen:
+        raise manifest_error('an adapter has a bad or repeated id')
+    seen.add(ident)
+    if not string_id(row['label'], 1) or not string_id(row['label_prefix'], 0):
+        raise manifest_error('adapter %s has a bad label number' % ident)
+    requires = row['requires']
+    if not isinstance(requires, str) or requires and not ADDON.fullmatch(requires):
+        raise manifest_error('adapter %s has a bad required add-on' % ident)
+    if not one_of(row['target'], MEDIA.values()):
+        raise manifest_error('adapter %s has an unknown target' % ident)
     try:
-        return registry()
-    except ConfigError:
-        return {}
+        adapter_path(row['path'])
+        for name in ('feature', 'tiles'):
+            if not isinstance(row[name], str):
+                raise ConfigError('That path is not allowed.')
+            if row[name]:
+                adapter_path(row[name])
+    except ConfigError as error:
+        raise manifest_error('adapter %s has a bad path' % ident) from error
+    if bool(row['feature']) != bool(row['tiles']):
+        raise manifest_error('adapter %s needs both feature and tiles paths' % ident)
+    return row
+
+
+def skin_config():
+    """Hub and widget slots plus the available adapters by id, from the skin manifest. One parser
+    serves both. An adapter whose required add-on is missing or disabled is left out."""
+    require_skin()
+    path = Path(xbmcvfs.translatePath(MANIFEST))
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise manifest_error('the file is missing or damaged') from error
+    if (not isinstance(data, dict) or set(data) != {'v', 'hub_slots', 'widget_slots', 'adapters'}
+            or type(data['v']) is not int or data['v'] != 2):
+        raise manifest_error('the version or the fields are not supported')
+    if not slot_count(data['hub_slots']) or not slot_count(data['widget_slots']) or not isinstance(data['adapters'], list):
+        raise manifest_error('the slot counts or the adapter list are bad')
+    seen = set()
+    rows = [manifest_adapter(row, seen) for row in data['adapters']]
+    adapters = {}
+    for row in rows:
+        if row['requires'] and not xbmc.getCondVisibility('System.AddonIsEnabled(%s)' % row['requires']):
+            continue
+        prefix = xbmc.getLocalizedString(row['label_prefix']) if row['label_prefix'] else ''
+        prefix = prefix + ' \u00b7 ' if prefix else ''
+        adapters[row['id']] = {'label': prefix + (xbmc.getLocalizedString(row['label']) or row['id']),
+                               'path': row['path'], 'target': row['target'],
+                               'feature': row['feature'], 'tiles': row['tiles']}
+    return (data['hub_slots'], data['widget_slots']), adapters
+
+
+def capacity():
+    return skin_config()[0]
+
+
+def registry():
+    return skin_config()[1]
+
+
+def icons():
+    folder = xbmcvfs.translatePath('special://skin/media/icons/')
+    names = (name[:-4] for name in xbmcvfs.listdir(folder)[1] if name.endswith('.png'))
+    return sorted(name for name in names if ICON.fullmatch(name))
 
 
 def board_capable(source, adapters):
@@ -322,7 +350,8 @@ def widget_state(widget, adapters):
     source = widget['source']
     if source['kind'] == 'adapter' and source['id'] not in adapters:
         return 'unavailable'
-    if widget['layout'] == 'board' and not board_capable(source, adapters):
+    # The skin owns the native Board capability check and shows the native-Board state for a stored native Board.
+    if widget['layout'] == 'board' and source['kind'] == 'adapter' and not board_capable(source, adapters):
         return 'unsupported'
     return 'ready'
 
@@ -444,6 +473,12 @@ def mark_reload(structural):
         _reload = True
 
 
+def cancel_reload():
+    """Cancel the Home reload after a successful navigation request."""
+    global _reload
+    _reload = False
+
+
 def flush():
     """Reload once after the command, while Starlight Home remains active."""
     global _reload
@@ -485,8 +520,8 @@ def reject_new_boards(doc, before, adapters):
 def commit(edit):
     """Apply one stable-id edit to the latest document. Lookups and dialogs happen before this call."""
     require_batch()
-    slots = capacity()
-    adapters, names = available_adapters(), set(icons())
+    slots, adapters = skin_config()
+    names = set(icons())
     with locked():
         doc = read() or default_config()
         before, boards = icon_set(doc), widget_layouts(doc)
@@ -494,6 +529,8 @@ def commit(edit):
         doc['rev'] += 1
         try:
             validate(json.loads(dumps(doc)))
+        except ConfigError:
+            raise
         except (ValueError, TypeError, KeyError) as error:
             raise ConfigError('That change is not valid.') from error
         if not icon_set(doc) - before <= names:
@@ -507,8 +544,7 @@ def commit(edit):
 def repair():
     """Build or rebuild the skin strings. A damaged document is kept and reported, never replaced."""
     require_batch()
-    slots = capacity()
-    adapters = available_adapters()
+    slots, adapters = skin_config()
     with locked():
         raw = skin_get(CONFIG)
         if raw:
@@ -529,8 +565,7 @@ def repair():
 def reset(raw):
     """Replace the damaged text the user confirmed with the defaults. The old text stays in Rejected."""
     require_batch()
-    slots = capacity()
-    adapters = available_adapters()
+    slots, adapters = skin_config()
     with locked():
         if skin_get(CONFIG) != raw:
             raise ConfigError('The Home settings changed. Nothing was reset.')
@@ -569,8 +604,11 @@ def activate(action):
     kind = action['t']
     if kind == 'window':
         xbmc.executebuiltin('ActivateWindow(' + PAGES[action['w']] + ')')
+        if action['w'] != 'home':
+            cancel_reload()
     elif kind == 'path':
         rpc('GUI.ActivateWindow', window=action['w'], parameters=[action['p'], 'return'])
+        cancel_reload()
     elif kind == 'media' and 'p' in action:
         rpc('Player.Open', item={'file': action['p']})
     elif kind == 'media':
@@ -579,17 +617,28 @@ def activate(action):
         rpc('Addons.ExecuteAddon', addonid=action['i'])
 
 
+def covered(action):
+    """The window names that show a hub action. The Live TV page and the tvchannels window cover every native PVR page."""
+    token = action['w']
+    if action['t'] == 'window':
+        return (PAGES[token],) + (PVR if token == 'livetv' else ())
+    return PVR if token == 'tvchannels' else (token,)
+
+
 def hub_for(hubs, folder):
-    """The hub whose action covers the page in view: a Starlight page, or the longest matching folder.
+    """The hub that owns the page in view. A Starlight page, or the longest matching folder, wins. Without
+    either, the one hub whose media window is open owns the page; two such hubs leave the page unmarked.
     Fixed pages keep their native identity."""
-    best, size = None, 0
+    best, size, media = None, 0, []
     for hub in hubs:
         action = hub['action']
-        score = 0
-        if action['t'] == 'window' and action['w'] not in FIXED_PAGES:
-            score = 1 if xbmc.getCondVisibility('Window.IsActive(%s)' % PAGES[action['w']]) else 0
-        elif action['t'] == 'path' and folder.startswith(action['p']):
-            score = len(action['p']) + 1 if xbmc.getCondVisibility('Window.IsActive(%s)' % action['w']) else 0
+        if action['t'] not in ('window', 'path') or action['t'] == 'window' and action['w'] in FIXED_PAGES:
+            continue
+        if not any(xbmc.getCondVisibility('Window.IsActive(%s)' % name) for name in covered(action)):
+            continue
+        score = 1 if action['t'] == 'window' else len(action['p']) + 1 if folder.startswith(action['p']) else 0
         if score > size:
             best, size = hub, score
-    return best
+        elif not score:
+            media.append(hub)
+    return best or (media[0] if len(media) == 1 else None)

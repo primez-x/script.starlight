@@ -93,11 +93,11 @@ def entry_rows(entries, slots, name, states=None):
     return [entry[name] + note(entry) for entry in entries]
 
 
-def toggle(entries, ident, slots):
+def set_enabled(entries, ident, enabled, slots):
     entry = config.find(entries, ident)
-    if not entry['enabled'] and not config.has_room(entries, slots):
+    if enabled and not entry['enabled'] and not config.has_room(entries, slots):
         raise config.ConfigError(NO_ROOM)
-    entry['enabled'] = not entry['enabled']
+    entry['enabled'] = enabled
 
 
 def remove(entries, ident):
@@ -271,7 +271,7 @@ def choose_action():
 
 def choose_icon():
     names = config.icons()
-    index = select('Icon', names)
+    index = select('Icon', [menu_item(name, name) for name in names], details=True)
     return names[index] if index >= 0 else None
 
 
@@ -298,7 +298,7 @@ def pick_shape():
 
 
 def pick_layout(widget):
-    board = config.board_capable(widget['source'], config.available_adapters())
+    board = config.board_capable(widget['source'], config.registry())
     layouts = [('Row', 'row')] + ([('Board', 'board')] if board else []) + [('Hero', 'hero')]
     index = select('Layout', [name for name, value in layouts])
     return layouts[index][1] if index >= 0 else None
@@ -312,7 +312,7 @@ def change_source(locate):
     if entry is None:
         raise config.Gone('That item was removed.')
     layout = None
-    if entry['layout'] == 'board' and not config.board_capable(picked['source'], config.available_adapters()):
+    if entry['layout'] == 'board' and not config.board_capable(picked['source'], config.registry()):
         notify('Board is not available for this source. Choose Row or Hero.')
         layout = pick_layout(dict(entry, source=picked['source']))
         if layout is None:
@@ -331,7 +331,7 @@ def handle(name, entry, kind, locate, slots):
     field = 'title' if kind == 'widget' else 'label'
     update = lambda **values: attempt(lambda doc: config.find(*locate(doc)).update(values))
     if name in ('Hide', 'Show'):
-        attempt(lambda doc: toggle(*locate(doc), slots))
+        attempt(lambda doc: set_enabled(*locate(doc), name == 'Show', slots))
     elif name in ('Name', 'Title'):
         label = ask(name, entry[field])
         if label:
@@ -439,7 +439,7 @@ def widgets(ident=None):
         return
     while True:
         doc = view()
-        adapters = config.available_adapters()
+        adapters = config.registry()
         states = {widget['id']: config.widget_state(widget, adapters) for widget in doc['widgets']}
         index = select('Widgets', entry_rows(doc['widgets'], slots, 'title', states) + ['Add widget'])
         if index < 0:
@@ -521,10 +521,10 @@ def open_hub(args):
 
 
 def focus():
-    """Mark the configured hub for a native page that opened directly. A valid custom hub and the
-    Settings identity stay."""
+    """Mark the configured hub that owns a native page that opened directly. The page in view wins over a
+    valid custom hub. Without a match, that hub and the Settings identity stay."""
     window = kodi.home()
-    role, current_id = window.getProperty(config.HUB), window.getProperty(config.HUB_ID)
+    role = window.getProperty(config.HUB)
     if role not in ('', 'home', 'search', 'custom'):
         return
     try:
@@ -534,10 +534,7 @@ def focus():
         return
     if doc is None or config.skin_get(config.APPLIED) != str(doc['rev']):
         return
-    shown = config.shown(doc['hubs'], slots)
-    if role == 'custom' and any(hub['id'] == current_id for hub in shown):
-        return
-    hub = config.hub_for(shown, xbmc.getInfoLabel('Container.FolderPath'))
+    hub = config.hub_for(config.shown(doc['hubs'], slots), xbmc.getInfoLabel('Container.FolderPath'))
     if hub:
         mark_hub('custom', hub['id'])
 
