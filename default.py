@@ -18,6 +18,9 @@ def dispatch(argv):
         if not separator or not key or key in args:
             raise ValueError('Use unique key=value arguments.')
         args[key] = value
+    if command.startswith('config.'):
+        from resources.lib import config_ui
+        return config_ui.run(command, args)
     if command in actions.COMMANDS:
         return actions.run(command, args)
     handler = {'search': search.run, 'search.select': search.select}.get(command)

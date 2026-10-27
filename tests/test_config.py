@@ -1,0 +1,1257 @@
+"""Failure inventory for the Starlight configuration model, written before runtime code.
+
+Writes: unquoted quotes, backslashes, commas, parentheses, Unicode, and literal INFO or
+LOCALIZE text in Skin.SetString; a one-argument Skin.SetString opens a keyboard; a write
+that reads back different; a clear that does not clear.
+Documents: empty, not JSON, wrong version, boolean or negative revision, duplicate ids,
+unknown keys, bad icons, bad actions, bad sources, executable or traversal paths.
+Commit: lock held by another process; lock held during dialog input; edit from stale
+state; two stable-id edits; removed target; failure before or after the document write;
+incomplete derived keys; Applied set before all keys; stale tail keys; capacity file
+missing or invalid; no write after cancel.
+Model: hide and show lose submenus; enabled count above the slot limit; disabled entries
+dropped; unavailable adapter hides a slot; defaults ignore old layout choices; old keys
+survive a successful commit; defaults replace malformed data without consent.
+Open: slot to stable id mismatch; removed target; user text in a builtin; free-form
+builtin actions; Back in a submenu runs an action.
+Chooser: cancel at each stage writes; provider error leaves the level; Back skips a
+level; folder label lost; media target lost; favourite command string executed; script,
+app, and unknown favourites accepted; adapters offered without Board support.
+Pins: file turned into a directory source; media without a validated identity; folder
+pinned with unknown media; no hub for a shortcut; context item shown outside Starlight.
+Dispatch: eager import of the config modules; unknown config argument.
+"""
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+
+from fakes import Kodi
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+STRINGS = {31012: 'Recently added movies', 31014: 'Recently added episodes', 31003: 'Movies', 31004: 'TV shows', 31005: 'Music', 31006: 'Discover',
+           31665: 'Live TV', 31011: 'Continue watching', 31013: 'Next up', 31438: 'Episodes'}
+ICONS = ('discover', 'home', 'livetv', 'more', 'movies', 'music', 'search', 'settings', 'tv')
+ADAPTERS = 'plugin://skin.starlight/?source=adapters'
+
+
+def trim_param(value):
+    """Port of the parameter trimming in Kodi's CUtil::SplitParams."""
+    if len(value) > 1 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    if len(value) > 3 and value[-1] == '"':
+        quote = value.find('"')
+        if 1 < quote < len(value) - 1 and value[quote - 1] == '=':
+            return value[:quote] + value[quote + 1:-1]
+    return value
+
+
+def split_exec(command):
+    """Port of CUtil::SplitParams and SplitExecFunction (Util.cpp, ExecString.cpp)."""
+    start, end = command.find('('), command.rfind(')')
+    function = command[:start].strip().lower()
+    text = command[start + 1:end]
+    params, quoted, last_escaped, depth, white, value = [], False, False, 0, 0, ''
+    for pos, char in enumerate(text):
+        escaped = pos > 0 and text[pos - 1] == '\\' and not last_escaped
+        last_escaped = escaped
+        if quoted:
+            if char == '"' and not escaped:
+                quoted = False
+        else:
+            if char == '"' and not escaped:
+                quoted = True
+            if depth and char == ')':
+                depth -= 1
+            if char == '(':
+                depth += 1
+            if not depth and char == ',':
+                params.append(trim_param(value[:white] if white else value))
+                value, white = '', 0
+                continue
+        if char in '"\\' and escaped:
+            value = value[:-1] + char
+            continue
+        if char == ' ' and not quoted:
+            if not value:
+                continue
+            white = white or len(value)
+        else:
+            white = 0
+        value += char
+    if depth or quoted:
+        raise AssertionError('unbalanced builtin: ' + command)
+    value = value[:white] if white else value
+    value = trim_param(value)
+    if value or params:
+        params.append(value)
+    return function, params
+
+
+class Script:
+    """Scripted native dialogs. An answer is an index or a label; an empty queue cancels."""
+
+    def __init__(self):
+        self.queue = {'select': [], 'input': [], 'yesno': []}
+        self.seen, self.notices, self.on_input, self.defaults = [], [], None, []
+
+    def answer(self, kind, *values):
+        self.queue[kind].extend(values)
+
+    def select(self, heading, items, *args, **kwargs):
+        self.seen.append((heading, list(items)))
+        if not self.queue['select']:
+            return -1
+        value = self.queue['select'].pop(0)
+        if isinstance(value, str):
+            if value not in items:
+                raise AssertionError('%r not in %r (%s)' % (value, items, heading))
+            return list(items).index(value)
+        return value
+
+    def input(self, heading, defaultt='', *args, **kwargs):
+        self.defaults.append(defaultt)
+        if self.on_input:
+            self.on_input()
+        return self.queue['input'].pop(0) if self.queue['input'] else ''
+
+    def yesno(self, *args, **kwargs):
+        return self.queue['yesno'].pop(0) if self.queue['yesno'] else False
+
+    def notification(self, heading, message, *args, **kwargs):
+        self.notices.append(message)
+
+    def headings(self):
+        return [heading for heading, items in self.seen]
+
+
+class World:
+    """Kodi fakes with a Skin.String store driven by a faithful builtin parser."""
+
+    def __init__(self, case):
+        self.kodi = Kodi().install()
+        self.tmp = Path(tempfile.mkdtemp())
+        case.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / 'temp').mkdir()
+        (self.tmp / 'skin' / 'resources').mkdir(parents=True)
+        (self.tmp / 'skin' / 'media' / 'icons').mkdir(parents=True)
+        for name in ICONS:
+            (self.tmp / 'skin' / 'media' / 'icons' / (name + '.png')).write_bytes(b'')
+        (self.tmp / 'skin' / 'media' / 'icons' / 'readme.txt').write_bytes(b'')
+        self.capacity({'v': 1, 'hub_slots': 10, 'widget_slots': 18})
+        self.strings, self.calls, self.count = {}, [], 0
+        self.fail_at, self.drop, self.mangle = None, set(), set()
+        self.dialog, self.directories, self.listitem = Script(), {}, None
+        xbmc, gui = sys.modules['xbmc'], sys.modules['xbmcgui']
+        xbmc.executebuiltin = self.builtin
+        xbmc.getInfoLabel = self.info
+        xbmc.getLocalizedString = lambda number: STRINGS.get(number, '')
+        self.skin_id = 'skin.starlight'
+        xbmc.getSkinDir = lambda: self.skin_id
+        gui.Dialog = lambda: self.dialog
+        gui.INPUT_ALPHANUM = 0
+        vfs = types.ModuleType('xbmcvfs')
+        vfs.translatePath = self.translate
+        vfs.listdir = lambda path: ([], sorted(os.listdir(path)))
+        sys.modules['xbmcvfs'] = vfs
+        self.kodi.conditions.update({'System.HasCoreFeature(contentoffset)', 'Window.IsActive(home)'})
+        self.kodi.responses.update({
+            'Files.GetDirectory': self.get_directory,
+            'GUI.ActivateWindow': {'result': 'OK'}, 'Player.Open': {'result': 'OK'},
+            'Addons.ExecuteAddon': {'result': 'OK'},
+        })
+        self.set_adapters()
+
+    def translate(self, path):
+        for prefix, folder in (('special://skin/', 'skin'), ('special://temp/', 'temp')):
+            if path.startswith(prefix):
+                return str(self.tmp / folder / path[len(prefix):])
+        raise AssertionError('unexpected path ' + path)
+
+    def capacity(self, value):
+        text = value if isinstance(value, str) else json.dumps(value)
+        (self.tmp / 'skin' / 'resources' / 'configuration.json').write_text(text)
+
+    def info(self, name):
+        match = re.fullmatch(r'Skin\.String\((.+)\)', name)
+        return self.strings.get(match.group(1).lower(), '') if match else self.kodi.labels.get(name, '')
+
+    def builtin(self, command, wait=False):
+        self.count += 1
+        if self.fail_at == self.count:
+            raise RuntimeError('simulated process failure')
+        self.calls.append(command)
+        function, params = split_exec(command)
+        if function == 'skin.setstring':
+            if len(params) < 2:
+                raise AssertionError('Skin.SetString with one argument opens a keyboard')
+            if wait is not True:
+                raise AssertionError('Skin writes must wait')
+            name = params[0].lower()
+            if name not in self.drop:
+                self.strings[name] = params[1] + ('x' if name in self.mangle else '')
+        elif function == 'skin.reset':
+            if wait is not True:
+                raise AssertionError('Skin writes must wait')
+            if params[0].lower() not in self.drop:
+                self.strings.pop(params[0].lower(), None)
+
+    def skin(self, name):
+        return self.strings.get(name.lower(), '')
+
+    def doc(self):
+        return json.loads(self.skin('Starlight.Config'))
+
+    def put(self, name, value):
+        self.strings[name.lower()] = value
+
+    def adapter_row(self, ident, label, part=True, target='videos'):
+        base = 'plugin://skin.starlight/?source=' + ident
+        props = {'Starlight.Adapter': ident, 'Starlight.Path': base + '&part=row',
+                 'Starlight.Target': target}
+        if part:
+            props.update({'Starlight.FeaturePath': base + '&part=feature',
+                          'Starlight.TilesPath': base + '&part=tiles'})
+        return {'label': label, 'file': base + '&part=row', 'filetype': 'directory',
+                'customproperties': props}
+
+    def set_adapters(self, rows=None):
+        rows = rows if rows is not None else [
+            self.adapter_row('continue', 'Continue watching'), self.adapter_row('movies', 'Movies', False),
+            self.adapter_row('next', 'Next up', False), self.adapter_row('episodes', 'Episodes', False),
+            self.adapter_row('livetv', 'Live TV', False, 'tv'),
+        ]
+        self.directories[ADAPTERS] = rows
+
+    def get_directory(self, params):
+        rows = self.directories.get(params['directory'])
+        if rows is None or rows == 'error':
+            return {'error': {'code': -32000, 'message': 'private ' + params['directory']}}
+        return {'result': {'files': rows}}
+
+    def calls_to(self, method):
+        return [call['params'] for call in self.kodi.calls if call['method'] == method]
+
+
+class ConfigCase(unittest.TestCase):
+    def setUp(self):
+        self.world = World(self)
+        for name in list(sys.modules):
+            # Drop the packages too: a stale submodule attribute would bypass sys.modules.
+            if name == 'resources' or name.startswith('resources.') or name == 'default':
+                del sys.modules[name]
+        self.config = importlib.import_module('resources.lib.config')
+        self.config.LOCK_TIMEOUT = 0.2
+
+    @property
+    def w(self):
+        return self.world
+
+    def ui(self):
+        return importlib.import_module('resources.lib.config_ui')
+
+    def repaired(self):
+        self.config.repair()
+        return self.w.doc()
+
+    def hub(self, doc, ident):
+        return next(hub for hub in doc['hubs'] if hub['id'] == ident)
+
+
+class ModelTests(ConfigCase):
+    def test_empty_document_creates_defaults_and_derived_keys(self):
+        self.assertEqual(self.config.repair(), 'ok')
+        doc = self.w.doc()
+        self.assertEqual([hub['id'] for hub in doc['hubs']], ['movies', 'tv', 'music', 'discover', 'livetv'])
+        self.assertEqual([w['id'] for w in doc['widgets']], ['continue', 'movies', 'next', 'episodes', 'livetv'])
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(doc['rev']))
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Movies')
+        self.assertEqual(self.w.skin('Hub.4.Label'), 'Discover')
+        self.assertEqual(self.w.skin('Hub.1.Icon'), 'movies')
+        self.assertEqual(self.w.skin('Hub.6.Id'), '')
+        self.assertEqual(self.w.skin('Home.Widget.1.Id'), 'continue')
+        self.assertEqual(self.w.skin('Home.Widget.1.Title'), 'Continue watching')
+        self.assertEqual(self.w.skin('Home.Widget.1.Layout'), 'board')
+        self.assertEqual(self.w.skin('Home.Widget.1.BoardMode'), 'adapter')
+        self.assertTrue(self.w.skin('Home.Widget.1.FeaturePath').endswith('part=feature'))
+        self.assertTrue(self.w.skin('Home.Widget.1.TilesPath').endswith('part=tiles'))
+        self.assertEqual(self.w.skin('Home.Widget.2.Shape'), 'poster')
+        self.assertEqual(self.w.skin('Home.Widget.3.Shape'), 'landscape')
+        self.assertEqual(self.w.skin('Home.Widget.5.Target'), 'tvchannels')
+        self.assertEqual(self.w.skin('Home.Widget.6.Id'), '')
+
+    def test_document_is_compact_ascii_and_native_widgets_derive_paths(self):
+        self.config.repair()
+        path = 'videodb://movies/sets/'
+
+        def edit(doc):
+            doc['widgets'][1]['source'] = {'kind': 'native', 'path': path, 'media': 'video'}
+            doc['widgets'][1]['title'] = 'Français "x"'
+        self.config.commit(edit)
+        raw = self.w.skin('Starlight.Config')
+        self.assertTrue(raw.isascii())
+        self.assertNotIn(', ', raw)
+        self.assertNotIn(': ', raw)
+        self.assertEqual(self.w.skin('Home.Widget.2.Path'), path)
+        self.assertEqual(self.w.skin('Home.Widget.2.Target'), 'videos')
+        self.assertEqual(self.w.skin('Home.Widget.2.BoardMode'), 'native')
+        self.assertEqual(self.w.skin('Home.Widget.2.FeaturePath'), '')
+        self.assertEqual(self.w.skin('Home.Widget.2.Title'), 'Français "x"')
+
+    def test_values_survive_the_native_builtin_parser(self):
+        self.config.repair()
+        awkward = ['He said "hi"', 'back\\slash\\', 'a, b (c) d', '  spaced  out ', 'Café 中文',
+                   '$INFO[Player.Title]', '$LOCALIZE[31003]', 'ends with quote"', '\\"', '="x"']
+        for number, value in enumerate(awkward):
+            def edit(doc, value=value):
+                doc['hubs'][0]['label'] = value.strip()
+            self.config.commit(edit)
+            expected = value.strip()
+            self.assertEqual(self.w.skin('Hub.1.Label'), expected)
+            self.assertEqual(self.w.doc()['hubs'][0]['label'], expected)
+
+    def test_skin_writes_always_carry_a_value_argument(self):
+        self.config.repair()
+        for command in self.w.calls:
+            function, params = split_exec(command)
+            if function == 'skin.setstring':
+                self.assertEqual(len(params), 2)
+
+    def test_mismatched_readback_fails_and_leaves_applied_empty(self):
+        self.config.repair()
+        self.w.mangle.add('hub.1.label')
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+
+    def test_dropped_write_fails(self):
+        self.config.repair()
+        self.w.drop.add('starlight.config')
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+
+    def test_malformed_documents_are_rejected_and_preserved(self):
+        good = self.config.default_config()
+        cases = ['not json', '[]', '{}', json.dumps(dict(good, v=2)), json.dumps(dict(good, rev=True)),
+                 json.dumps(dict(good, rev=-1)), json.dumps(dict(good, extra=1)),
+                 json.dumps(dict(good, hubs=good['hubs'] + good['hubs'])),
+                 json.dumps(dict(good, hubs=[dict(good['hubs'][0], icon='../x')])),
+                 json.dumps(dict(good, hubs=[dict(good['hubs'][0], action={'t': 'builtin', 'c': 'Quit()'})])),
+                 json.dumps(dict(good, hubs=[dict(good['hubs'][0], enabled='yes')])),
+                 json.dumps(dict(good, widgets=[dict(good['widgets'][0], layout='grid')])),
+                 json.dumps(dict(good, widgets=[dict(good['widgets'][0], shape='circle')])),
+                 json.dumps(dict(good, widgets=[dict(good['widgets'][0], source={'kind': 'native', 'path': 'script://x', 'media': 'video'})]))]
+        for raw in cases:
+            self.w.strings.clear()
+            self.w.put('Starlight.Config', raw)
+            self.w.put('Starlight.Config.Applied', '3')
+            self.assertEqual(self.config.repair(), 'rejected', raw)
+            self.assertEqual(self.w.skin('Starlight.Config.Rejected'), raw)
+            self.assertEqual(self.w.skin('Starlight.Config'), raw)
+            self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+            with self.assertRaises(self.config.ConfigError):
+                self.config.commit(lambda doc: None)
+            self.assertEqual(self.w.skin('Starlight.Config'), raw)
+
+    def test_reset_requires_the_exact_rejected_text(self):
+        self.w.put('Starlight.Config', 'broken')
+        self.assertEqual(self.config.repair(), 'rejected')
+        self.w.put('Starlight.Config', 'broken again')
+        self.assertEqual(self.config.repair(reset_raw='broken'), 'rejected')
+        self.assertEqual(self.w.skin('Starlight.Config'), 'broken again')
+        self.assertEqual(self.config.repair(reset_raw='broken again'), 'ok')
+        self.assertEqual(self.w.skin('Starlight.Config.Rejected'), 'broken again')
+        self.assertEqual(len(self.w.doc()['hubs']), 5)
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+
+    def test_capacity_file_is_required(self):
+        for value in (None, 'nope', {'v': 2, 'hub_slots': 10, 'widget_slots': 18},
+                      {'v': 1, 'hub_slots': 0, 'widget_slots': 18}, {'v': 1, 'hub_slots': 10},
+                      {'v': 1, 'hub_slots': True, 'widget_slots': 18}):
+            path = self.w.tmp / 'skin' / 'resources' / 'configuration.json'
+            if value is None:
+                path.unlink()
+            else:
+                self.w.capacity(value)
+            with self.assertRaises(self.config.ConfigError):
+                self.config.repair()
+            with self.assertRaises(self.config.ConfigError):
+                self.config.commit(lambda doc: None)
+            self.assertEqual(self.w.calls, [])
+
+    def test_enabled_entries_count_against_slots_and_hidden_entries_keep_data(self):
+        self.w.capacity({'v': 1, 'hub_slots': 2, 'widget_slots': 3})
+        self.config.repair()
+        doc = self.w.doc()
+        self.assertEqual(len(doc['hubs']), 5)
+        self.assertEqual(self.w.skin('Hub.2.Id'), 'tv')
+        self.assertEqual(self.w.skin('Hub.3.Id'), '')
+        self.assertEqual(self.w.skin('Home.Widget.3.Id'), 'next')
+        self.assertEqual(self.w.skin('Home.Widget.4.Id'), '')
+
+        def hide(doc):
+            doc['hubs'][0]['enabled'] = False
+        self.config.commit(hide)
+        self.assertEqual(self.w.skin('Hub.1.Id'), 'tv')
+        self.assertEqual(self.w.skin('Hub.2.Id'), 'music')
+        self.assertEqual(len(self.w.doc()['hubs']), 5)
+        self.assertEqual([hub['id'] for hub in self.config.shown(self.w.doc()['hubs'], 2)], ['tv', 'music'])
+        with self.assertRaises(ValueError):
+            self.ui().run('config.open', {'slot': '3'})
+
+    def test_hide_and_show_keep_submenu_and_id(self):
+        self.config.repair()
+
+        def add(doc):
+            self.hub(doc, 'music')['subs'].append(
+                {'id': 'a1', 'label': 'Albums', 'icon': 'music',
+                 'action': {'t': 'path', 'w': 'music', 'p': 'musicdb://albums/'}})
+        self.config.commit(add)
+        self.assertEqual(self.w.skin('Hub.3.HasSubs'), 'true')
+        self.config.commit(lambda doc: self.hub(doc, 'music').update(enabled=False))
+        self.assertEqual(self.w.skin('Hub.3.Id'), 'discover')
+        self.config.commit(lambda doc: self.hub(doc, 'music').update(enabled=True))
+        music = self.hub(self.w.doc(), 'music')
+        self.assertEqual(music['subs'][0]['id'], 'a1')
+        self.assertEqual(self.w.skin('Hub.3.HasSubs'), 'true')
+
+    def test_unavailable_adapter_blocks_projection_without_hiding_data(self):
+        self.config.repair()
+        before = self.w.skin('Starlight.Config')
+        self.w.set_adapters([self.w.adapter_row('continue', 'Continue watching')])
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: self.hub(doc, 'movies').update(label='Films'))
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.skin('Home.Widget.2.Id'), 'movies')
+
+    def test_adapter_registry_failure_blocks_the_write(self):
+        self.w.directories[ADAPTERS] = 'error'
+        with self.assertRaises(self.config.ConfigError):
+            self.config.repair()
+        self.assertEqual(self.w.calls, [])
+
+    def test_old_layout_choices_migrate_once_and_old_keys_go(self):
+        self.w.put('Home.Continue.Layout', 'hero')
+        self.w.put('Home.Movies.Layout', 'poster')
+        self.w.put('Home.Next.Layout', 'square')
+        self.w.put('Home.Episodes.Layout', 'board')
+        doc = self.repaired()
+        widgets = {w['id']: w for w in doc['widgets']}
+        self.assertEqual((widgets['continue']['layout'], widgets['continue']['shape']), ('hero', 'landscape'))
+        self.assertEqual((widgets['movies']['layout'], widgets['movies']['shape']), ('row', 'poster'))
+        self.assertEqual((widgets['next']['layout'], widgets['next']['shape']), ('row', 'square'))
+        self.assertEqual((widgets['episodes']['layout'], widgets['episodes']['shape']), ('board', 'landscape'))
+        for name in ('Continue', 'Movies', 'Next', 'Episodes'):
+            self.assertEqual(self.w.skin('Home.%s.Layout' % name), '')
+
+    def test_old_keys_stay_when_the_first_commit_fails(self):
+        self.w.put('Home.Continue.Layout', 'hero')
+        self.w.mangle.add('starlight.config')
+        with self.assertRaises(self.config.ConfigError):
+            self.config.repair()
+        self.assertEqual(self.w.skin('Home.Continue.Layout'), 'hero')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+
+    def test_first_repair_reloads_home_once(self):
+        self.config.repair()
+        self.assertEqual(self.w.calls.count('ReloadSkin()'), 1)
+        self.config.repair()
+        self.assertEqual(self.w.calls.count('ReloadSkin()'), 1)
+
+    def test_no_reload_outside_home(self):
+        self.w.kodi.conditions.discard('Window.IsActive(home)')
+        self.config.repair()
+        self.assertNotIn('ReloadSkin()', self.w.calls)
+
+    def test_valid_repair_without_changes_writes_nothing(self):
+        self.config.repair()
+        self.w.calls.clear()
+        self.config.repair()
+        self.assertEqual(self.w.calls, [])
+
+    def test_repair_rebuilds_missing_and_stale_derived_keys(self):
+        self.config.repair()
+        self.w.strings.pop('hub.2.label')
+        self.w.put('Hub.9.Label', 'stale')
+        self.w.put('Starlight.Config.Applied', '')
+        self.config.repair()
+        self.assertEqual(self.w.skin('Hub.2.Label'), 'TV shows')
+        self.assertEqual(self.w.skin('Hub.9.Label'), '')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+
+    def test_commit_clears_unused_tail_keys(self):
+        self.config.repair()
+        self.config.commit(lambda doc: doc['hubs'].pop())
+        self.assertEqual(self.w.skin('Hub.5.Id'), '')
+        self.assertEqual(self.w.skin('Hub.5.Label'), '')
+        self.assertEqual(self.w.skin('Hub.4.Id'), 'discover')
+
+
+class CommitTests(ConfigCase):
+    def test_failure_before_the_document_write_keeps_the_old_document(self):
+        self.config.repair()
+        before, rev = self.w.skin('Starlight.Config'), self.w.doc()['rev']
+        self.w.count, self.w.fail_at = 0, 2
+        with self.assertRaises(RuntimeError):
+            self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+        self.w.fail_at = None
+        self.config.repair()
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Movies')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(rev))
+
+    def test_failure_after_the_document_write_is_repaired_from_the_new_document(self):
+        self.config.repair()
+        self.w.count, self.w.fail_at = 0, 4
+        with self.assertRaises(RuntimeError):
+            self.config.commit(lambda doc: doc['hubs'][0].update(label='Films', icon='home'))
+        self.assertEqual(self.w.doc()['hubs'][0]['label'], 'Films')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+        self.w.fail_at = None
+        self.config.repair()
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+        self.assertEqual(self.w.skin('Hub.1.Icon'), 'home')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+
+    def test_applied_is_empty_until_every_key_is_written(self):
+        self.config.repair()
+        seen = []
+        original = self.w.builtin
+
+        def spy(command, wait=False):
+            function, params = split_exec(command)
+            if function == 'skin.setstring' and params[0] == 'Starlight.Config.Applied':
+                seen.append(self.w.calls[:])
+            original(command, wait)
+        sys.modules['xbmc'].executebuiltin = spy
+        self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+        written = [split_exec(c)[1][0] for c in seen[-1] if split_exec(c)[0] == 'skin.setstring']
+        self.assertIn('Hub.1.Label', written)
+        self.assertEqual(split_exec(self.w.calls[-1])[1][0], 'Starlight.Config.Applied')
+
+    def test_two_stable_id_edits_keep_both(self):
+        self.config.repair()
+        first = lambda doc: self.hub(doc, 'movies').update(label='Films')
+        second = lambda doc: doc['widgets'][1].update(title='Cinema')
+        self.config.commit(second)
+        self.config.commit(first)
+        doc = self.w.doc()
+        self.assertEqual(doc['hubs'][0]['label'], 'Films')
+        self.assertEqual(doc['widgets'][1]['title'], 'Cinema')
+
+    def test_edit_of_a_removed_id_cancels_without_overwriting(self):
+        self.config.repair()
+        self.config.commit(lambda doc: doc['hubs'].pop(1))
+        rev = self.w.doc()['rev']
+        with self.assertRaises(self.config.Gone):
+            self.config.commit(lambda doc: self.config.find(doc['hubs'], 'tv').update(label='x'))
+        self.assertEqual(self.w.doc()['rev'], rev)
+        self.assertNotIn('tv', [hub['id'] for hub in self.w.doc()['hubs']])
+
+    def test_lock_failure_writes_nothing(self):
+        self.config.repair()
+        self.w.calls.clear()
+        blocker = sqlite3.connect(str(self.w.tmp / 'temp' / 'starlight-config.db'), isolation_level=None)
+        blocker.execute('BEGIN IMMEDIATE')
+        try:
+            with self.assertRaises(self.config.ConfigError):
+                self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        finally:
+            blocker.execute('ROLLBACK')
+            blocker.close()
+        self.assertEqual(self.w.calls, [])
+
+    def test_edit_error_releases_the_lock(self):
+        self.config.repair()
+        with self.assertRaises(ZeroDivisionError):
+            self.config.commit(lambda doc: 1 / 0)
+        self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+
+    def test_invalid_edit_result_is_refused(self):
+        self.config.repair()
+        before = self.w.skin('Starlight.Config')
+        for edit in (lambda doc: doc['hubs'][0].update(icon='nope/../x'),
+                     lambda doc: doc['hubs'][0].update(action={'t': 'builtin', 'c': 'Quit()'}),
+                     lambda doc: doc['hubs'][0].update(label='')):
+            with self.assertRaises(self.config.ConfigError):
+                self.config.commit(edit)
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+
+
+class ValidationTests(ConfigCase):
+    def test_paths(self):
+        good = ['videodb://movies/titles/', 'musicdb://albums/', 'library://video/movies/',
+                'special://videoplaylists/', 'special://musicplaylists/a.xsp',
+                'special://profile/playlists/video/', 'plugin://plugin.video.x/?a=1&b=..',
+                'pvr://channels/tv/']
+        for path in good:
+            self.assertEqual(self.config.valid_path(path), path)
+        bad = ['', None, 5, 'script://x', 'addons://sources/video/', 'androidapp://x', 'file:///etc/passwd',
+               '/etc/passwd', 'smb://host/share', 'http://x/', 'special://home/', 'special://profile/addon_data/',
+               'special://profile/playlists/../x', 'plugin://plugin.video.x/../y', 'plugin://plugin.video.x/%2e%2e/y',
+               'plugin://', 'plugin://bad id/', 'videodb://a\nb', 'videodb://' + 'a' * 2000]
+        for path in bad:
+            with self.assertRaises(self.config.ConfigError, msg=repr(path)):
+                self.config.valid_path(path)
+
+    def test_actions(self):
+        good = [{'t': 'window', 'w': 'discover'}, {'t': 'path', 'w': 'videos', 'p': 'videodb://movies/'},
+                {'t': 'media', 'p': 'plugin://plugin.video.x/?play=1'}, {'t': 'media', 'k': 'movie', 'i': 4},
+                {'t': 'addon', 'i': 'script.module-x_y.1'}]
+        for action in good:
+            self.assertEqual(self.config.valid_action(action), action)
+        bad = [None, {}, {'t': 'builtin', 'c': 'Quit()'}, {'t': 'window', 'w': 'RunScript(x)'},
+               {'t': 'window', 'w': 'discover', 'x': 1}, {'t': 'path', 'w': 'programs', 'p': 'videodb://movies/'},
+               {'t': 'path', 'w': 'videos', 'p': 'script://x'}, {'t': 'media', 'k': 'tvshow', 'i': 4},
+               {'t': 'media', 'k': 'movie', 'i': 0}, {'t': 'media', 'k': 'movie', 'i': True},
+               {'t': 'media', 'k': 'movie'}, {'t': 'addon', 'i': 'x),Quit('}, {'t': 'addon', 'i': ''}]
+        for action in bad:
+            with self.assertRaises(self.config.ConfigError, msg=repr(action)):
+                self.config.valid_action(action)
+
+    def test_icons_come_from_the_skin_directory(self):
+        self.assertEqual(self.config.icons(), sorted(ICONS))
+        self.config.repair()
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: doc['hubs'][0].update(icon='unknown'))
+        self.config.commit(lambda doc: doc['hubs'][0].update(icon='home'))
+        self.assertEqual(self.w.skin('Hub.1.Icon'), 'home')
+
+
+class OpenTests(ConfigCase):
+    def run_ui(self, command, **args):
+        return self.ui().run(command, {key: str(value) for key, value in args.items()})
+
+    def test_default_hubs_open_without_user_text_in_builtins(self):
+        self.config.repair()
+        self.w.calls.clear()
+        self.run_ui('config.open', id='movies')
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow'),
+                         [{'window': 'videos', 'parameters': ['videodb://movies/titles/', 'return']}])
+        self.run_ui('config.open', id='music')
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow')[1],
+                         {'window': 'music', 'parameters': ['plugin://skin.starlight/?source=music', 'return']})
+        self.run_ui('config.open', id='discover')
+        self.run_ui('config.open', id='livetv')
+        self.assertEqual(self.w.calls, ['ActivateWindow(11101)', 'ActivateWindow(11107)'])
+
+    def test_hub_id_resolves_after_another_hub_is_removed(self):
+        self.config.repair()
+        self.config.commit(lambda doc: doc['hubs'].pop(0))
+        self.run_ui('config.open', id='tv')
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow')[0]['parameters'], ['videodb://tvshows/titles/', 'return'])
+
+    def test_bad_slots_and_arguments_do_nothing(self):
+        self.config.repair()
+        self.w.calls.clear()
+        for args in ({'id': ''}, {'id': 'missing'}, {'id': 'x),Quit()'}, {'id': 'movies', 'path': 'videodb://'}, {}, {'slot': '1'}):
+            with self.assertRaises(ValueError, msg=repr(args)):
+                self.ui().run('config.open', args)
+        self.assertEqual(self.w.calls, [])
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow'), [])
+
+    def test_media_and_addon_actions_use_json_rpc(self):
+        self.config.repair()
+
+        def edit(doc):
+            doc['hubs'][0]['action'] = {'t': 'media', 'k': 'movie', 'i': 7}
+            doc['hubs'][1]['action'] = {'t': 'media', 'p': 'plugin://plugin.video.x/?a=%22b%22'}
+            doc['hubs'][2]['action'] = {'t': 'addon', 'i': 'script.x'}
+        self.config.commit(edit)
+        self.w.calls.clear()
+        for ident in ('movies', 'tv', 'music'):
+            self.run_ui('config.open', id=ident)
+        self.assertEqual(self.w.calls_to('Player.Open'),
+                         [{'item': {'movieid': 7}}, {'item': {'file': 'plugin://plugin.video.x/?a=%22b%22'}}])
+        self.assertEqual(self.w.calls_to('Addons.ExecuteAddon'), [{'addonid': 'script.x'}])
+        self.assertEqual(self.w.calls, [])
+
+    def test_submenu_lists_entries_and_back_does_nothing(self):
+        self.config.repair()
+        subs = [{'id': 's1', 'label': 'Albums', 'icon': 'music', 'action': {'t': 'path', 'w': 'music', 'p': 'musicdb://albums/'}},
+                {'id': 's2', 'label': 'Search', 'icon': 'search', 'action': {'t': 'window', 'w': 'search'}}]
+        self.config.commit(lambda doc: self.hub(doc, 'music').update(subs=subs))
+        self.run_ui('config.submenu', id='music')
+        self.assertEqual(self.w.dialog.seen[-1][1], ['Albums', 'Search'])
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow'), [])
+        self.w.dialog.answer('select', 'Search')
+        self.w.calls.clear()
+        self.run_ui('config.submenu', id='music')
+        self.assertEqual(self.w.calls, ['ActivateWindow(11100)'])
+
+    def test_submenu_without_entries_is_a_plain_message(self):
+        self.config.repair()
+        self.run_ui('config.submenu', id='movies')
+        self.assertEqual(self.w.dialog.seen, [])
+        self.assertEqual(len(self.w.dialog.notices), 1)
+
+    def test_removed_target_opens_nothing(self):
+        self.config.repair()
+        self.config.commit(lambda doc: doc['hubs'].__setitem__(0, dict(doc['hubs'][0], enabled=False)))
+        self.w.calls.clear()
+        with self.assertRaises(ValueError):
+            self.run_ui('config.open', id='movies')
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow'), [])
+
+
+class HubEditorTests(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.config.repair()
+
+    def edit(self, *answers, inputs=(), yes=()):
+        self.w.dialog.answer('select', *answers)
+        self.w.dialog.answer('input', *inputs)
+        self.w.dialog.answer('yesno', *yes)
+        self.ui().run('config.hubs', {})
+
+    def test_rename_keeps_the_stable_id(self):
+        self.edit('Movies', 'Name', inputs=['Films'])
+        self.assertEqual(self.w.doc()['hubs'][0]['id'], 'movies')
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+
+    def test_cancelled_name_writes_nothing(self):
+        before = self.w.skin('Starlight.Config')
+        self.w.calls.clear()
+        self.edit('Movies', 'Name', inputs=[''])
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.calls, [])
+
+    def test_icon_choice_is_limited_to_skin_icons(self):
+        self.edit('Movies', 'Icon', 'home')
+        self.assertEqual(self.w.skin('Hub.1.Icon'), 'home')
+        icons = [items for heading, items in self.w.dialog.seen if heading == 'Icon'][0]
+        self.assertEqual(icons, sorted(ICONS))
+
+    def test_hide_show_and_order(self):
+        self.edit('TV shows', 'Hide')
+        self.assertEqual(self.w.skin('Hub.2.Id'), 'music')
+        self.assertFalse(self.w.doc()['hubs'][1]['enabled'])
+        self.edit('TV shows (hidden)', 'Show')
+        self.assertEqual(self.w.skin('Hub.2.Id'), 'tv')
+        self.edit('Music', 'Move up')
+        self.assertEqual([hub['id'] for hub in self.w.doc()['hubs']][:3], ['movies', 'music', 'tv'])
+        self.assertEqual(self.w.skin('Hub.2.Id'), 'music')
+
+    def test_show_is_refused_at_capacity(self):
+        self.w.capacity({'v': 1, 'hub_slots': 5, 'widget_slots': 18})
+        self.config.commit(lambda doc: self.hub(doc, 'tv').update(enabled=False))
+        self.config.commit(lambda doc: doc['hubs'].append(
+            {'id': 'x1', 'enabled': True, 'label': 'Extra', 'icon': 'more', 'subs': [],
+             'action': {'t': 'window', 'w': 'search'}}))
+        self.edit('TV shows (hidden)', 'Show')
+        self.assertFalse(self.hub(self.w.doc(), 'tv')['enabled'])
+        self.assertEqual(len(self.w.dialog.notices), 1)
+
+    def test_remove_needs_confirmation_and_keeps_others(self):
+        self.edit('Music', 'Remove', yes=[False])
+        self.assertEqual(len(self.w.doc()['hubs']), 5)
+        self.edit('Music', 'Remove', yes=[True])
+        self.assertEqual([hub['id'] for hub in self.w.doc()['hubs']], ['movies', 'tv', 'discover', 'livetv'])
+
+    def test_add_hub_with_a_page_action(self):
+        self.edit('Add hub', 'Starlight page', 'Settings', 'home', inputs=['Control'])
+        hub = self.w.doc()['hubs'][-1]
+        self.assertEqual((hub['label'], hub['icon'], hub['action']), ('Control', 'home', {'t': 'window', 'w': 'settings'}))
+        self.assertTrue(re.fullmatch(r'[0-9a-f]{8}', hub['id']))
+        self.assertTrue(hub['enabled'])
+
+    def test_cancel_at_each_add_stage_writes_nothing(self):
+        before = self.w.skin('Starlight.Config')
+        self.w.calls.clear()
+        self.edit('Add hub')
+        self.edit('Add hub', inputs=['Control'])
+        self.edit('Add hub', 'Starlight page', 'Settings', inputs=['Control'])
+        self.edit('Add hub', 'Starlight page', inputs=['Control'])
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.calls, [])
+
+    def test_removed_hub_during_edit_is_reported_and_other_edit_stays(self):
+        def interfere():
+            self.config.commit(lambda doc: doc['hubs'].pop(0))
+        self.w.dialog.on_input = interfere
+        self.edit('Movies', 'Name', inputs=['Films'])
+        self.assertEqual([hub['id'] for hub in self.w.doc()['hubs']], ['tv', 'music', 'discover', 'livetv'])
+        self.assertEqual(len(self.w.dialog.notices), 1)
+
+    def test_dialog_input_runs_outside_the_lock(self):
+        def probe():
+            other = sqlite3.connect(str(self.w.tmp / 'temp' / 'starlight-config.db'), timeout=0, isolation_level=None)
+            try:
+                other.execute('BEGIN IMMEDIATE')
+                other.execute('ROLLBACK')
+            finally:
+                other.close()
+        self.w.dialog.on_input = probe
+        self.edit('Movies', 'Name', inputs=['Films'])
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+
+    def test_submenu_editor_add_rename_move_remove(self):
+        self.edit('Music', 'Submenu', 'Add entry', 'Starlight page', 'Search', 'search', inputs=['Find'])
+        subs = self.hub(self.w.doc(), 'music')['subs']
+        self.assertEqual([s['label'] for s in subs], ['Find'])
+        self.assertEqual(subs[0]['action'], {'t': 'window', 'w': 'search'})
+        self.assertEqual(self.w.skin('Hub.3.HasSubs'), 'true')
+        self.edit('Music', 'Submenu', 'Find', 'Name', inputs=['Look up'])
+        self.assertEqual(self.hub(self.w.doc(), 'music')['subs'][0]['label'], 'Look up')
+        self.edit('Music', 'Submenu', 'Look up', 'Remove', yes=[True])
+        self.assertEqual(self.hub(self.w.doc(), 'music')['subs'], [])
+        self.assertEqual(self.w.skin('Hub.3.HasSubs'), '')
+
+    def test_unlimited_submenu_entries(self):
+        for number in range(30):
+            self.config.commit(lambda doc, n=number: self.hub(doc, 'music')['subs'].append(
+                {'id': 's%d' % n, 'label': 'Entry %d' % n, 'icon': 'more', 'action': {'t': 'window', 'w': 'search'}}))
+        self.assertEqual(len(self.hub(self.w.doc(), 'music')['subs']), 30)
+
+    def test_back_levels_leave_without_writes(self):
+        before = self.w.skin('Starlight.Config')
+        self.edit('Movies', -1, -1)
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+
+    def test_damaged_document_asks_for_repair_instead_of_editing(self):
+        self.w.put('Starlight.Config', 'broken')
+        self.edit('Movies')
+        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
+        self.assertEqual(self.w.skin('Starlight.Config.Rejected'), 'broken')
+
+
+class WidgetEditorTests(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.config.repair()
+
+    def edit(self, *answers, inputs=(), yes=()):
+        self.w.dialog.answer('select', *answers)
+        self.w.dialog.answer('input', *inputs)
+        self.w.dialog.answer('yesno', *yes)
+        self.ui().run('config.widgets', {})
+
+    def widget(self, ident):
+        return next(w for w in self.w.doc()['widgets'] if w['id'] == ident)
+
+    def test_title_shape_layout_and_order(self):
+        self.edit('Recently added movies', 'Title', inputs=['Films'])
+        self.assertEqual(self.w.skin('Home.Widget.2.Title'), 'Films')
+        self.edit('Films', 'Shape', 'Square')
+        self.assertEqual(self.w.skin('Home.Widget.2.Shape'), 'square')
+        self.edit('Films', 'Layout', 'Hero')
+        self.assertEqual(self.w.skin('Home.Widget.2.Layout'), 'hero')
+        self.edit('Films', 'Move up')
+        self.assertEqual(self.w.skin('Home.Widget.1.Id'), 'movies')
+
+    def test_board_is_offered_only_when_the_source_supports_it(self):
+        self.edit('Recently added movies', 'Layout')
+        self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Hero'])
+        self.edit('Continue watching', 'Layout')
+        self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Board', 'Hero'])
+        self.w.kodi.conditions.discard('System.HasCoreFeature(contentoffset)')
+        self.w.set_adapters()
+        self.config.commit(lambda doc: doc['widgets'][1].update(
+            source={'kind': 'native', 'path': 'videodb://movies/sets/', 'media': 'video'}))
+        self.edit('Recently added movies', 'Layout')
+        self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Hero'])
+
+    def test_add_a_native_widget_from_the_chooser(self):
+        self.w.directories['videodb://'] = [
+            {'label': 'Recently added movies', 'file': 'videodb://movies/', 'filetype': 'directory'}]
+        self.w.directories['videodb://movies/'] = [
+            {'label': 'Sets', 'file': 'videodb://movies/sets/', 'filetype': 'directory'},
+            {'label': 'Film.mkv', 'file': 'videodb://movies/titles/1', 'filetype': 'file'}]
+        self.w.directories['videodb://movies/sets/'] = []
+        self.edit('Add widget', 'Video library', 'Recently added movies', 'Sets', 'Use this folder', inputs=['Film sets'])
+        widget = self.w.doc()['widgets'][-1]
+        self.assertEqual(widget['source'], {'kind': 'native', 'path': 'videodb://movies/sets/', 'media': 'video'})
+        self.assertEqual((widget['title'], widget['shape'], widget['layout']), ('Film sets', 'poster', 'row'))
+        self.assertEqual(self.w.skin('Home.Widget.6.Path'), 'videodb://movies/sets/')
+
+    def test_chooser_title_defaults_to_the_folder_label(self):
+        self.w.directories['videodb://'] = [{'label': 'Recently added movies', 'file': 'videodb://movies/', 'filetype': 'directory'}]
+        self.w.directories['videodb://movies/'] = []
+        self.edit('Add widget', 'Video library', 'Recently added movies', 'Use this folder', inputs=['x'])
+        self.assertEqual(self.w.dialog.defaults, ['Recently added movies'])
+
+    def test_add_an_adapter_widget(self):
+        self.w.set_adapters(self.w.directories[ADAPTERS] + [self.w.adapter_row('discovertrending', 'Trending', True)])
+        self.edit('Add widget', 'Starlight sources', 'Trending', inputs=['Trending'])
+        widget = self.w.doc()['widgets'][-1]
+        self.assertEqual(widget['source'], {'kind': 'adapter', 'id': 'discovertrending'})
+        self.assertEqual(self.w.skin('Home.Widget.1.BoardMode'), 'adapter')
+
+    def test_music_source_sets_the_music_target_and_square_shape(self):
+        self.w.directories['musicdb://'] = [{'label': 'Albums', 'file': 'musicdb://albums/', 'filetype': 'directory'}]
+        self.w.directories['musicdb://albums/'] = []
+        self.edit('Add widget', 'Music library', 'Albums', 'Use this folder', inputs=['Albums'])
+        widget = self.w.doc()['widgets'][-1]
+        self.assertEqual((widget['source']['media'], widget['shape']), ('music', 'square'))
+        self.assertEqual(self.w.skin('Home.Widget.6.Target'), 'music')
+
+    def test_change_source_keeps_title_and_id(self):
+        self.w.directories['videodb://'] = [{'label': 'Sets', 'file': 'videodb://sets/', 'filetype': 'directory'}]
+        self.w.directories['videodb://sets/'] = []
+        self.edit('Recently added movies', 'Source', 'Video library', 'Sets', 'Use this folder')
+        widget = self.widget('movies')
+        self.assertEqual(widget['title'], 'Recently added movies')
+        self.assertEqual(widget['source']['path'], 'videodb://sets/')
+
+    def test_cancel_at_each_chooser_stage_writes_nothing(self):
+        self.w.directories['videodb://'] = [{'label': 'Recently added movies', 'file': 'videodb://movies/', 'filetype': 'directory'}]
+        self.w.directories['videodb://movies/'] = []
+        before = self.w.skin('Starlight.Config')
+        self.w.calls.clear()
+        self.edit('Add widget')
+        self.edit('Add widget', 'Video library')
+        self.edit('Add widget', 'Video library', 'Recently added movies')
+        self.edit('Add widget', 'Video library', 'Recently added movies', 'Use this folder')
+        self.edit('Add widget', 'Video library', 'Recently added movies', -1, -1, -1)
+        self.edit('Add widget', 'Starlight sources', -1, -1)
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.calls, [])
+
+    def test_back_moves_to_the_parent_level(self):
+        self.w.directories['videodb://'] = [{'label': 'Recently added movies', 'file': 'videodb://movies/', 'filetype': 'directory'}]
+        self.w.directories['videodb://movies/'] = []
+        self.edit('Add widget', 'Video library', 'Recently added movies', -1, 'Recently added movies', -1, -1, -1)
+        self.assertEqual(self.w.dialog.headings(), [
+            'Widgets', 'Choose source', 'Video library', 'Recently added movies', 'Video library', 'Recently added movies',
+            'Video library', 'Choose source', 'Widgets'])
+
+    def test_provider_error_keeps_the_current_level(self):
+        self.w.directories['videodb://'] = [{'label': 'Broken', 'file': 'videodb://broken/', 'filetype': 'directory'},
+                                           {'label': 'Fine', 'file': 'videodb://fine/', 'filetype': 'directory'}]
+        self.w.directories['videodb://broken/'] = 'error'
+        self.edit('Add widget', 'Video library', 'Broken', -1, -1, -1)
+        self.assertEqual(self.w.dialog.headings().count('Video library'), 2)
+        self.assertEqual(len(self.w.dialog.notices), 1)
+        self.assertNotIn('videodb', self.w.dialog.notices[0])
+
+    def test_missing_provider_is_a_message_not_a_crash(self):
+        self.edit('Add widget', 'Video add-ons', -1)
+        self.assertEqual(len(self.w.dialog.notices), 1)
+
+    def test_unsafe_rows_are_not_offered(self):
+        self.w.directories['videodb://'] = [
+            {'label': 'Evil', 'file': 'script://evil', 'filetype': 'directory'},
+            {'label': 'Up', 'file': 'plugin://x/../y', 'filetype': 'directory'},
+            {'label': 'Good', 'file': 'videodb://good/', 'filetype': 'directory'},
+            {'label': 'Clip', 'file': 'videodb://clip/1', 'filetype': 'file'}]
+        self.edit('Add widget', 'Video library', -1, -1)
+        listing = [items for h, items in self.w.dialog.seen if h == 'Video library'][0]
+        self.assertEqual(listing, ['Use this folder', 'Good'])
+
+    def test_favourites_use_typed_actions_only(self):
+        self.w.kodi.responses['Favourites.GetFavourites'] = {'result': {'favourites': [
+            {'title': 'Folder', 'type': 'window', 'window': 'videos', 'windowparameter': 'videodb://tvshows/titles/'},
+            {'title': 'Music dir', 'type': 'window', 'window': 'music', 'windowparameter': 'musicdb://artists/'},
+            {'title': 'Settings', 'type': 'window', 'window': 'settings', 'windowparameter': ''},
+            {'title': 'Script', 'type': 'script', 'path': 'special://home/x.py'},
+            {'title': 'App', 'type': 'androidapp', 'path': 'com.x'},
+            {'title': 'Odd', 'type': 'unknown', 'path': 'Quit()'},
+            {'title': 'Clip', 'type': 'media', 'path': 'plugin://plugin.video.x/?play=1'}]}}
+        self.edit('Add widget', 'Favourites', 'Folder', inputs=['Shows'])
+        self.assertEqual([items for h, items in self.w.dialog.seen if h == 'Favourites'][0], ['All favourites', 'Folder', 'Music dir'])
+        widget = self.w.doc()['widgets'][-1]
+        self.assertEqual(widget['source'], {'kind': 'native', 'path': 'videodb://tvshows/titles/', 'media': 'video'})
+        self.assertEqual(self.w.calls_to('Favourites.GetFavourites')[0].get('properties'),
+                         ['path', 'window', 'windowparameter'])
+
+    def test_widget_capacity_counts_enabled_entries(self):
+        self.w.capacity({'v': 1, 'hub_slots': 10, 'widget_slots': 5})
+        self.edit('Add widget')
+        self.assertEqual(len(self.w.doc()['widgets']), 5)
+        self.assertEqual(len(self.w.dialog.notices), 1)
+        self.assertNotIn('Choose source', self.w.dialog.headings())
+        self.edit('Recently added movies', 'Hide')
+        self.edit('Add widget', 'Starlight sources', 'Next up', inputs=['Again'])
+        self.assertEqual(len(self.w.doc()['widgets']), 6)
+
+    def test_remove_widget_with_confirmation(self):
+        self.edit('Recently added movies', 'Remove', yes=[True])
+        self.assertEqual([w['id'] for w in self.w.doc()['widgets']], ['continue', 'next', 'episodes', 'livetv'])
+        self.assertEqual(self.w.skin('Home.Widget.5.Id'), '')
+
+
+class ActionChooserTests(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.config.repair()
+
+    def test_hub_action_from_a_folder_and_a_file(self):
+        self.w.directories['plugin://plugin.video.x/'] = [
+            {'label': 'Sub', 'file': 'plugin://plugin.video.x/?d=1', 'filetype': 'directory'},
+            {'label': 'Play', 'file': 'plugin://plugin.video.x/?p=1', 'filetype': 'file'}]
+        self.w.directories['addons://sources/video/'] = [
+            {'label': 'X', 'file': 'plugin://plugin.video.x/', 'filetype': 'directory'}]
+        self.w.dialog.answer('select', 'Movies', 'Action', 'Folder or file', 'Video add-ons', 'X', 'Play')
+        self.ui().run('config.hubs', {})
+        self.assertEqual(self.w.doc()['hubs'][0]['action'], {'t': 'media', 'p': 'plugin://plugin.video.x/?p=1'})
+        self.w.dialog.answer('select', 'Movies', 'Action', 'Folder or file', 'Video add-ons', 'X', 'Use this folder')
+        self.ui().run('config.hubs', {})
+        self.assertEqual(self.w.doc()['hubs'][0]['action'],
+                         {'t': 'path', 'w': 'videos', 'p': 'plugin://plugin.video.x/'})
+
+    def test_hub_chooser_keeps_live_tv_and_omits_widget_adapters(self):
+        self.w.dialog.answer('select', 'Movies', 'Action', 'Folder or file')
+        self.ui().run('config.hubs', {})
+        roots = [items for h, items in self.w.dialog.seen if h == 'Choose source'][0]
+        self.assertNotIn('Starlight sources', roots)
+        self.assertIn('Live TV', roots)
+
+    def test_program_addon_action_uses_installed_addons_only(self):
+        self.w.kodi.responses['Addons.GetAddons'] = {'result': {'addons': [
+            {'addonid': 'script.tool', 'name': 'Tool', 'type': 'xbmc.python.script'}]}}
+        self.w.dialog.answer('select', 'Movies', 'Action', 'Program add-on', 'Tool')
+        self.ui().run('config.hubs', {})
+        self.assertEqual(self.w.doc()['hubs'][0]['action'], {'t': 'addon', 'i': 'script.tool'})
+        call = self.w.calls_to('Addons.GetAddons')[0]
+        self.assertEqual((call['type'], call['enabled']), ('xbmc.addon.executable', True))
+
+
+class PinTests(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.config.repair()
+
+    def item(self, path, folder, label='Item', dbtype='', dbid=0, music=False):
+        tag = types.SimpleNamespace(getMediaType=lambda: dbtype, getDbId=lambda: dbid)
+        empty = types.SimpleNamespace(getMediaType=lambda: '', getDbId=lambda: 0)
+        return types.SimpleNamespace(getPath=lambda: path, isFolder=lambda: folder, getLabel=lambda: label,
+                                     getVideoInfoTag=lambda: empty if music else tag,
+                                     getMusicInfoTag=lambda: tag if music else empty)
+
+    def pin(self, item, *answers):
+        self.w.dialog.answer('select', *answers)
+        self.ui().pin(item)
+
+    def test_folder_becomes_a_widget_with_the_folder_label(self):
+        self.pin(self.item('videodb://movies/sets/', True, 'Sets'), 'Home widget')
+        widget = self.w.doc()['widgets'][-1]
+        self.assertEqual(widget['title'], 'Sets')
+        self.assertEqual(widget['source'], {'kind': 'native', 'path': 'videodb://movies/sets/', 'media': 'video'})
+
+    def test_folder_becomes_a_hub_submenu_entry(self):
+        self.pin(self.item('musicdb://albums/', True, 'Albums'), 'Hub submenu', 'Music')
+        subs = self.hub(self.w.doc(), 'music')['subs']
+        self.assertEqual(subs[0]['label'], 'Albums')
+        self.assertEqual(subs[0]['action'], {'t': 'path', 'w': 'music', 'p': 'musicdb://albums/'})
+        self.assertIn(subs[0]['icon'], ICONS)
+
+    def test_plugin_folder_asks_for_the_media_kind(self):
+        self.pin(self.item('plugin://plugin.audio.x/?d=1', True, 'Mix'), 'Home widget', 'Music')
+        self.assertEqual(self.w.doc()['widgets'][-1]['source']['media'], 'music')
+
+    def test_plugin_folder_uses_the_active_window_when_known(self):
+        self.w.kodi.conditions.add('Window.IsActive(music)')
+        self.pin(self.item('plugin://plugin.audio.x/?d=1', True, 'Mix'), 'Home widget')
+        self.assertEqual(self.w.doc()['widgets'][-1]['source']['media'], 'music')
+
+    def test_library_movie_becomes_a_typed_shortcut(self):
+        self.w.kodi.responses['VideoLibrary.GetMovieDetails'] = {'result': {'moviedetails': {'movieid': 9}}}
+        self.pin(self.item('videodb://movies/titles/9', False, 'Heat', 'movie', 9), 'Movies')
+        sub = self.hub(self.w.doc(), 'movies')['subs'][0]
+        self.assertEqual(sub['action'], {'t': 'media', 'k': 'movie', 'i': 9})
+        self.assertEqual(sub['label'], 'Heat')
+
+    def test_missing_library_item_is_refused(self):
+        self.w.kodi.responses['VideoLibrary.GetMovieDetails'] = {'error': {'code': -32602}}
+        self.pin(self.item('videodb://movies/titles/9', False, 'Heat', 'movie', 9), 'Movies')
+        self.assertEqual(self.hub(self.w.doc(), 'movies')['subs'], [])
+        self.assertEqual(len(self.w.dialog.notices), 1)
+
+    def test_song_identity_is_validated_with_the_music_library(self):
+        self.w.kodi.responses['AudioLibrary.GetSongDetails'] = {'result': {'songdetails': {'songid': 3}}}
+        self.pin(self.item('musicdb://songs/3', False, 'Song', 'song', 3, music=True), 'Music')
+        self.assertEqual(self.hub(self.w.doc(), 'music')['subs'][0]['action'], {'t': 'media', 'k': 'song', 'i': 3})
+
+    def test_plugin_file_becomes_a_path_shortcut_never_a_widget(self):
+        self.pin(self.item('plugin://plugin.video.x/?play=1', False, 'Clip'), 'Music')
+        self.assertEqual(self.hub(self.w.doc(), 'music')['subs'][0]['action'],
+                         {'t': 'media', 'p': 'plugin://plugin.video.x/?play=1'})
+        self.assertEqual(len(self.w.doc()['widgets']), 5)
+        choices = [items for h, items in self.w.dialog.seen][0]
+        self.assertNotIn('Home widget', choices)
+
+    def test_unsafe_path_is_refused(self):
+        before = self.w.skin('Starlight.Config')
+        self.pin(self.item('script://evil', False, 'Bad'), 'Music')
+        self.pin(self.item('smb://host/x', True, 'Bad'), 'Home widget')
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(len(self.w.dialog.notices), 2)
+
+    def test_cancel_at_each_pin_stage_writes_nothing(self):
+        before = self.w.skin('Starlight.Config')
+        self.pin(self.item('musicdb://albums/', True, 'Albums'))
+        self.pin(self.item('musicdb://albums/', True, 'Albums'), 'Hub submenu')
+        self.pin(self.item('plugin://plugin.audio.x/?d=1', True, 'Mix'), 'Home widget')
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+
+    def test_pin_with_no_enabled_hub_is_a_message(self):
+        self.config.commit(lambda doc: doc['hubs'].clear())
+        self.pin(self.item('plugin://plugin.video.x/?play=1', False, 'Clip'))
+        self.assertEqual(len(self.w.dialog.notices), 1)
+
+    def test_context_script_pins_the_focused_item(self):
+        item = self.item('videodb://movies/sets/', True, 'Sets')
+        sys.listitem = item
+        self.addCleanup(lambda: delattr(sys, 'listitem'))
+        self.w.dialog.answer('select', 'Home widget')
+        namespace = {'__name__': '__main__'}
+        source = (Path(__file__).resolve().parents[1] / 'context.py').read_text()
+        exec(compile(source, 'context.py', 'exec'), namespace)
+        self.assertEqual(self.w.doc()['widgets'][-1]['title'], 'Sets')
+
+    def test_context_item_is_hidden_outside_starlight(self):
+        import xml.etree.ElementTree as ET
+        root = ET.parse(Path(__file__).resolve().parents[1] / 'addon.xml').getroot()
+        points = [e for e in root.findall('extension') if e.get('point') == 'kodi.context.item']
+        self.assertEqual(len(points), 1)
+        item = points[0].find('menu/item')
+        self.assertEqual(item.get('library'), 'context.py')
+        self.assertIn('Skin.String(Starlight.Config.Applied)', item.find('visible').text)
+        self.assertTrue(item.find('label').text.strip())
+
+
+class DispatchTests(ConfigCase):
+    def test_config_commands_load_lazily_and_route(self):
+        default = importlib.import_module('default')
+        self.assertNotIn('resources.lib.config_ui', sys.modules)
+        self.config.repair()
+        default.dispatch(['config.hubs'])
+        self.assertIn('resources.lib.config_ui', sys.modules)
+        self.assertEqual(self.w.dialog.headings()[0], 'Hubs')
+        default.dispatch(['config.widgets'])
+        self.assertEqual(self.w.dialog.headings()[1], 'Widgets')
+        default.dispatch(['config.open', 'id=movies'])
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow')[0]['window'], 'videos')
+
+    def test_config_repair_command_confirms_before_reset(self):
+        default = importlib.import_module('default')
+        self.w.put('Starlight.Config', 'broken')
+        default.dispatch(['config.repair'])
+        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
+        self.w.dialog.answer('yesno', True)
+        default.dispatch(['config.repair'])
+        self.assertEqual(len(self.w.doc()['hubs']), 5)
+
+    def test_config_pin_command_reads_the_focused_item(self):
+        default = importlib.import_module('default')
+        self.config.repair()
+        self.w.kodi.labels.update({'ListItem.FileNameAndPath': 'videodb://movies/sets/', 'ListItem.Label': 'Sets'})
+        self.w.kodi.conditions.add('ListItem.IsFolder')
+        self.w.dialog.answer('select', 'Home widget')
+        default.dispatch(['config.pin'])
+        self.assertEqual(self.w.doc()['widgets'][-1]['source']['path'], 'videodb://movies/sets/')
+
+    def test_config_arguments_are_checked(self):
+        default = importlib.import_module('default')
+        for argv in (['config.unknown'], ['config.open', 'slot=1', 'slot=2'], ['config.hubs', 'label=x']):
+            with self.assertRaises(ValueError):
+                default.dispatch(argv)
+
+    def test_existing_commands_still_route(self):
+        default = importlib.import_module('default')
+        with self.assertRaises(ValueError):
+            default.dispatch(['nonsense'])
+
+
+
+class ReviewCorrectionsTests(ConfigCase):
+    def test_active_skin_is_required_even_when_capacity_exists(self):
+        self.w.skin_id = 'skin.arctic.fuse.3'
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: None)
+        self.assertEqual(self.w.calls, [])
+
+    def test_skin_switch_stops_further_writes(self):
+        self.config.repair()
+        self.w.calls.clear()
+        self.w.skin_id = 'skin.arctic.fuse.3'
+        with self.assertRaises(self.config.ConfigError):
+            self.config.skin_set('Hub.1.Label', 'Changed')
+        self.assertEqual(self.w.calls, [])
+
+    def test_default_titles_and_live_tv_use_existing_native_routes(self):
+        doc = self.repaired()
+        self.assertEqual(doc['widgets'][1]['title'], 'Recently added movies')
+        self.assertEqual(doc['widgets'][3]['title'], 'Recently added episodes')
+        self.assertEqual(doc['widgets'][4]['source'], {
+            'kind': 'native', 'path': 'pvr://channels/tv/All channels/?view=lastplayed', 'media': 'tv'})
+
+    def test_native_path_punctuation_round_trips_as_data(self):
+        path = 'plugin://plugin.video.example/?name="a,b()"&path=back\\slash&label=\u00e9'
+        self.config.repair()
+        self.config.commit(lambda doc: doc['widgets'][1].update(source={
+            'kind': 'native', 'path': path, 'media': 'video'}))
+        self.assertEqual(self.w.skin('Home.Widget.2.Path'), path)
+        self.config.activate({'t': 'path', 'w': 'videos', 'p': path})
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow')[-1]['parameters'][0], path)
+
+    def test_native_favourites_can_be_a_live_widget_source(self):
+        ui = self.ui()
+        self.w.kodi.responses['Favourites.GetFavourites'] = {'result': {'favourites': []}}
+        self.w.dialog.answer('select', 'Favourites', 'All favourites')
+        picked = ui.choose('widget')
+        self.assertEqual(picked['source'], {'kind': 'native', 'path': 'favourites://', 'media': 'video'})
+
+    def test_playlist_file_is_offered_as_a_widget_source(self):
+        path = 'special://videoplaylists/Space.xsp'
+        self.w.directories['special://videoplaylists/'] = [
+            {'label': 'Space', 'file': path, 'filetype': 'file'}]
+        self.w.dialog.answer('select', 'Video playlists', 'Space')
+        picked = self.ui().choose('widget')
+        self.assertEqual(picked['source']['path'], path)
+
+    def test_delayed_open_keeps_the_id_captured_before_reorder(self):
+        self.config.repair()
+        captured = self.w.skin('Hub.1.Id')
+        self.config.commit(lambda doc: self.config.move(doc['hubs'], captured, 1))
+        self.ui().run('config.open', {'id': captured})
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow')[-1]['parameters'][0],
+                         'videodb://movies/titles/')
+
+    def test_submenu_selection_rechecks_the_selected_stable_id(self):
+        self.config.repair()
+        sub = {'id': 's1', 'label': 'Albums', 'icon': 'music',
+               'action': {'t': 'path', 'w': 'music', 'p': 'musicdb://albums/'}}
+        self.config.commit(lambda doc: self.hub(doc, 'music').update(subs=[sub]))
+        ui = self.ui()
+        def select_then_remove(heading, rows):
+            self.config.commit(lambda doc: self.hub(doc, 'music').update(subs=[]))
+            return 0
+        ui.select = select_then_remove
+        with self.assertRaises(self.config.Gone):
+            ui.run('config.submenu', {'id': 'music'})
+        self.assertEqual(self.w.calls_to('GUI.ActivateWindow'), [])
+
+    def test_board_source_change_requires_a_layout_choice(self):
+        self.config.repair()
+        before = self.w.skin('Starlight.Config')
+        self.w.kodi.conditions.discard('System.HasCoreFeature(contentoffset)')
+        self.w.directories['videodb://'] = []
+        self.w.dialog.answer('select', 'Continue watching', 'Source', 'Video library',
+                             'Use this folder', -1, -1, -1)
+        self.ui().run('config.widgets', {})
+        self.assertEqual(self.w.skin('Starlight.Config'), before)
+
+    def test_incomplete_projection_is_repaired_before_open(self):
+        self.config.repair()
+        self.w.put('Starlight.Config.Applied', '')
+        self.w.put('Hub.1.Label', 'Incomplete')
+        self.ui().run('config.open', {'id': 'movies'})
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Movies')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+
+if __name__ == '__main__':
+    unittest.main()

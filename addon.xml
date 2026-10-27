@@ -1,16 +1,27 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="1.0.1" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="1.1.0" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
   <extension point="xbmc.service" library="service.py"/>
   <extension point="xbmc.python.script" library="default.py"/>
+  <extension point="kodi.context.item">
+    <menu id="kodi.core.main">
+      <item library="context.py">
+        <label>Pin to Starlight</label>
+        <visible>!String.IsEmpty(Skin.String(Starlight.Config.Applied)) + [ListItem.IsFolder | !String.IsEmpty(ListItem.FileNameAndPath)]</visible>
+      </item>
+    </menu>
+  </extension>
   <extension point="xbmc.addon.metadata">
-    <summary lang="en_GB">Music queue and search helpers for Starlight.</summary>
-    <description lang="en_GB">Publishes next-track metadata and the final fifteen-second countdown. Routes music actions through Spotify Kodi Connect and ranks native library search results with optional Spotify and Plex sources.</description>
+    <summary lang="en_GB">Home configuration, music, and Search for Starlight.</summary>
+    <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Routes music actions through Spotify Kodi Connect and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v1.0.1
+    <news>v1.1.0
+Configure hubs, icons, actions, submenus, and Home widgets. Choose sources, shapes, Board or Hero, order, and visibility. Pin sources and items. Save changes as one configuration document.
+
+v1.0.1
 Keep Search responses separate by request so delayed workers cannot replace current results or Busy state. Keep Spotify song titles, artists, albums, durations, and artwork during Search playback.
 Start Search songs in a fresh music queue without stream probes.
 
