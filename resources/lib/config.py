@@ -106,14 +106,22 @@ def keys(value, names):
     return value
 
 
+def _valid_utf8(value):
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def text(value):
-    if not isinstance(value, str) or not 1 <= len(value) <= 60 or CONTROL.search(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 60 or CONTROL.search(value) or not _valid_utf8(value):
         raise ConfigError('Names use 1 to 60 characters.')
     return value
 
 
 def valid_path(path):
-    if (not isinstance(path, str) or not 1 <= len(path) <= 1024 or CONTROL.search(path)):
+    if not isinstance(path, str) or not 1 <= len(path) <= 1024 or CONTROL.search(path) or not _valid_utf8(path):
         raise ConfigError('That path is not allowed.')
     parts = urlsplit(path)
     if path == 'favourites://':

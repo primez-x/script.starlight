@@ -881,10 +881,14 @@ class ValidationTests(ConfigCase):
         bad = ['', None, 5, 'script://x', 'addons://sources/video/', 'androidapp://x', 'file:///etc/passwd',
                '/etc/passwd', 'smb://host/share', 'http://x/', 'special://home/', 'special://profile/addon_data/',
                'special://profile/playlists/../x', 'plugin://plugin.video.x/../y', 'plugin://plugin.video.x/%2e%2e/y',
-               'plugin://', 'plugin://bad id/', 'videodb://a\nb', 'videodb://' + 'a' * 2000]
+               'plugin://', 'plugin://bad id/', 'videodb://a\nb', 'videodb://movies/\ud800', 'videodb://' + 'a' * 2000]
         for path in bad:
             with self.assertRaises(self.config.ConfigError, msg=repr(path)):
                 self.config.valid_path(path)
+
+    def test_text_rejects_lone_surrogates(self):
+        with self.assertRaises(self.config.ConfigError):
+            self.config.text('Bad \ud800 Name')
 
     def test_actions(self):
         good = [{'t': 'window', 'w': 'discover'}, {'t': 'path', 'w': 'videos', 'p': 'videodb://movies/'},
