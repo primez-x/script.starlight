@@ -12,6 +12,14 @@ def dispatch(argv):
     if not argv:
         raise ValueError('A Starlight command is required.')
     command, *arguments = argv
+    if command == 'theme':
+        if len(arguments) != 1:
+            raise ValueError('Choose one colour theme.')
+        from resources.lib import themes
+        return themes.apply(arguments[0])
+    if command == 'theme.restore' and not arguments:
+        from resources.lib import themes
+        return themes.restore()
     args = {}
     for argument in arguments:
         key, separator, value = argument.partition('=')

@@ -118,12 +118,15 @@ class QueueMonitor(xbmc.Monitor):
 
 
 def run():
+    from .themes import ThemeService
+    themes = ThemeService()
     monitor = QueueMonitor()
     service = NextTrackService()
     service.clear()
     due = 0
     try:
         while not monitor.abortRequested():
+            themes.refresh()
             now = time.monotonic()
             if monitor.dirty or now >= due:
                 monitor.dirty = False
