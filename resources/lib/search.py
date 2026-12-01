@@ -41,7 +41,8 @@ def rank_key(record):
     resume = (record.get('resume') or {}).get('position', 0)
     progress = record.get('inprogress') or resume > 0
     status = 0 if progress else 2 if record.get('playcount', 0) > 0 else 1
-    return tier, status, words(record['title']), record['source'], kind, str(record['id'])
+    source_rank = 0 if record['source'] == 'library' else 1
+    return tier, status, source_rank, words(record['title']), record['source'], kind, str(record['id'])
 
 
 def rank(query, records):
