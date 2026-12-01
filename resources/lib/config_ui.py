@@ -107,16 +107,17 @@ def remove(entries, ident):
 # Reset
 
 def reset():
-    """Explicit reset of damaged settings. The exact text on screen is checked again before replacement."""
-    raw = config.skin_get(config.CONFIG)
+    """Explicit reset of damaged settings. The exact file text is checked again before replacement."""
+    raw = config.read_raw()
     try:
-        config.parse(raw)
+        if raw is not None:
+            config.parse(raw)
         damaged = False
     except config.Malformed:
-        damaged = bool(raw)
+        damaged = True
     if not damaged:
         notify('The Home settings are not damaged.')
-    elif xbmcgui.Dialog().yesno('Starlight', 'Reset the Home settings to the defaults? The damaged text stays saved.'):
+    elif xbmcgui.Dialog().yesno('Starlight', 'Reset the Home settings to the defaults? The damaged file stays saved.'):
         soft(config.reset, raw)
 
 
@@ -580,7 +581,7 @@ def pin_to_hub(label, action):
 
 
 def pin_subject(path, folder, label, kind, ident):
-    config.require_batch()
+    config.require_skin()
     label = (label or 'Pinned item')[:60]
     if not folder:
         # A file or episode becomes a typed shortcut, never a directory source.
@@ -621,7 +622,6 @@ def run(command, args):
         elif command == 'config.focus':
             focus()
         else:
-            config.require_batch()
             if command == 'config.repair':
                 config.repair()
             elif command == 'config.reset':

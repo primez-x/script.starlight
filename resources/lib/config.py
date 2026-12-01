@@ -1,28 +1,30 @@
-"""Starlight Home configuration: one document, derived skin strings, one lock.
+"""Starlight Home configuration: one JSON file, derived skin strings, one lock.
 
-The document lives in the native Skin.String Starlight.Config. The skin reads only the
-derived Hub.N.* and Home.Widget.N.* strings, and only while Starlight.Config.Applied
-equals the document revision. Every publish is one native Skin.SetStrings batch.
+The document lives in special://profile/addon_data/script.starlight/home.json and writes
+atomically. The skin reads only the derived Hub.N.* and Home.Widget.N.* strings while
+Starlight.Config.Applied equals the document revision. Every projection uses stock Kodi
+Skin.SetString and Skin.Reset builtins with Applied cleared first and set last.
 """
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import uuid
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote as url_quote, unquote, urlsplit
 
 import xbmc
 import xbmcvfs
 
 from .kodi import RpcError, rpc
 
-CONFIG = 'Starlight.Config'
+PROFILE_DIR = 'special://profile/addon_data/script.starlight/'
+CONFIG_FILE = 'home.json'
+REJECTED_FILE = 'home.json.rejected'
 APPLIED = 'Starlight.Config.Applied'
-REJECTED = 'Starlight.Config.Rejected'
 STATUS = 'Starlight.Config.Status'
 SKIN = 'skin.starlight'
-BATCH = 'System.HasCoreFeature(skinsettingsbatch)'
 HUB = 'Starlight.Hub'
 HUB_ID = 'Starlight.Hub.Id'
 MANIFEST = 'special://skin/resources/configuration.json'
@@ -204,8 +206,11 @@ def validate(doc):
 
 def parse(raw):
     try:
+        if not isinstance(raw, str):
+            raise ValueError('Document text is required.')
+        raw.encode('utf-8')
         return validate(json.loads(raw))
-    except (ValueError, RecursionError) as error:
+    except (ValueError, UnicodeEncodeError, RecursionError) as error:
         raise Malformed('The Starlight Home settings are damaged.') from error
 
 
@@ -213,17 +218,63 @@ def icon_set(doc):
     return {entry['icon'] for hub in doc['hubs'] for entry in [hub] + hub['subs']}
 
 
-# Skin boundary
+# File and skin boundary
+
+def config_path():
+    return Path(xbmcvfs.translatePath(PROFILE_DIR)) / CONFIG_FILE
+
+
+def rejected_path():
+    return Path(xbmcvfs.translatePath(PROFILE_DIR)) / REJECTED_FILE
+
+
+def read_raw():
+    path = config_path()
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ConfigError('Starlight could not read the Home settings file.') from error
+    try:
+        return data.decode('utf-8')
+    except UnicodeDecodeError:
+        return data.decode('utf-8', errors='surrogateescape')
+
+
+def write_atomic(path, content):
+    data = content.encode('utf-8') if isinstance(content, str) else content
+    tmp = path.parent / (path.name + '.%s.tmp' % uuid.uuid4().hex)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        try:
+            directory = os.open(str(path.parent), os.O_RDONLY)
+        except OSError:
+            directory = -1
+        if directory >= 0:
+            try:
+                os.fsync(directory)
+            except OSError:
+                pass
+            finally:
+                os.close(directory)
+    except OSError as error:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise ConfigError('Starlight could not save the Home settings file.') from error
+
 
 def require_skin():
     if xbmc.getSkinDir() != SKIN:
         raise ConfigError('Open Starlight before changing Home.')
-
-
-def require_batch():
-    require_skin()
-    if not xbmc.getCondVisibility(BATCH):
-        raise ConfigError('Update Kodi to configure Starlight Home.')
 
 
 def skin_get(name):
@@ -235,15 +286,33 @@ def quote(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def skin_set_many(values):
-    """Apply every value in one native mutation, then read each back. The native side checks the
-    owner and rejects the whole map for another skin. An empty value clears the string."""
-    require_batch()
+def skin_set(name, value):
+    require_skin()
+    if value:
+        xbmc.executebuiltin('Skin.SetString(' + quote(name) + ',' + quote(value) + ')', True)
+    else:
+        xbmc.executebuiltin('Skin.Reset(' + quote(name) + ')', True)
+
+
+def skin_set_many(values, applied=None):
+    """Apply changed keys with stock Kodi builtins, clearing Applied first and setting Applied last."""
+    require_skin()
     if not values:
         return
-    payload = json.dumps(values, separators=(',', ':'), ensure_ascii=True)
-    xbmc.executebuiltin('Skin.SetStrings(' + quote(SKIN) + ',' + quote(payload) + ')', True)
-    if any(skin_get(name) != value for name, value in values.items()):
+    if applied is not None and skin_get(APPLIED):
+        skin_set(APPLIED, '')
+    for name in sorted(values):
+        if name == APPLIED:
+            continue
+        skin_set(name, values[name])
+    if applied is not None:
+        skin_set(APPLIED, applied)
+    elif APPLIED in values:
+        skin_set(APPLIED, values[APPLIED])
+    verify = dict(values)
+    if applied is not None:
+        verify[APPLIED] = applied
+    if any(skin_get(name) != value for name, value in verify.items()):
         raise ConfigError('Kodi did not save the Starlight Home settings.')
 
 
@@ -339,18 +408,22 @@ def icons():
     return sorted(name for name in names if ICON.fullmatch(name))
 
 
+def native_board_url(part, media, path):
+    return 'plugin://skin.starlight/?source=native&part=%s&media=%s&path=%s' % (
+        part, media, url_quote(path, safe=''))
+
+
 def board_capable(source, adapters):
     if source['kind'] == 'adapter':
         adapter = adapters.get(source['id'])
         return bool(adapter and adapter['feature'] and adapter['tiles'])
-    return xbmc.getCondVisibility('System.HasCoreFeature(contentoffset)')
+    return True
 
 
 def widget_state(widget, adapters):
     source = widget['source']
     if source['kind'] == 'adapter' and source['id'] not in adapters:
         return 'unavailable'
-    # The skin owns the native Board capability check and shows the native-Board state for a stored native Board.
     if widget['layout'] == 'board' and source['kind'] == 'adapter' and not board_capable(source, adapters):
         return 'unsupported'
     return 'ready'
@@ -378,8 +451,8 @@ def default_config():
 
 
 def read():
-    raw = skin_get(CONFIG)
-    return parse(raw) if raw else None
+    raw = read_raw()
+    return parse(raw) if raw is not None else None
 
 
 def shown(entries, slots):
@@ -425,6 +498,9 @@ def widget_fields(widget, adapters):
                       TilesPath=adapter['tiles'], BoardMode='adapter')
     else:
         fields.update(Path=source['path'], Target=MEDIA[source['media']], BoardMode='native')
+        if widget['layout'] == 'board':
+            fields.update(FeaturePath=native_board_url('feature', source['media'], source['path']),
+                          TilesPath=native_board_url('tiles', source['media'], source['path']))
     return fields
 
 
@@ -488,20 +564,18 @@ def flush():
             xbmc.executebuiltin('ReloadSkin()')
 
 
-def publish(doc, adapters, slots, rewrite, extra=None):
-    """Write every changed key in one native batch, Applied and Status included. Returns True when
-    Home needs new controls."""
+def publish(doc, adapters, slots):
+    """Write every changed key with stock builtins, Applied last. Returns True when Home needs new controls."""
     want = derive(doc, adapters, *slots)
     values = {name: want.get(name, '') for name in slot_keys(*slots)}
     values.update({APPLIED: str(doc['rev']), STATUS: 'ready'})
     values.update(dict.fromkeys(LEGACY.values(), ''))
-    values.update(extra or {})
-    if rewrite:
-        values[CONFIG] = dumps(doc)
     values = {name: value for name, value in values.items() if skin_get(name) != value}
+    if not values:
+        return False
     structural = not skin_get(APPLIED) or any(
         name.startswith('Home.Widget.') and name.rsplit('.', 1)[1] in STRUCTURE for name in values)
-    skin_set_many(values)
+    skin_set_many(values, applied=str(doc['rev']))
     return structural
 
 
@@ -519,7 +593,7 @@ def reject_new_boards(doc, before, adapters):
 
 def commit(edit):
     """Apply one stable-id edit to the latest document. Lookups and dialogs happen before this call."""
-    require_batch()
+    require_skin()
     slots, adapters = skin_config()
     names = set(icons())
     with locked():
@@ -527,8 +601,9 @@ def commit(edit):
         before, boards = icon_set(doc), widget_layouts(doc)
         edit(doc)
         doc['rev'] += 1
+        serialized = dumps(doc)
         try:
-            validate(json.loads(dumps(doc)))
+            validate(json.loads(serialized))
         except ConfigError:
             raise
         except (ValueError, TypeError, KeyError) as error:
@@ -536,42 +611,55 @@ def commit(edit):
         if not icon_set(doc) - before <= names:
             raise ConfigError('That icon is not in the skin.')
         reject_new_boards(doc, boards, adapters)
-        structural = publish(doc, adapters, slots, True)
+        write_atomic(config_path(), serialized)
+        structural = publish(doc, adapters, slots)
     mark_reload(structural)
     return doc
 
 
 def repair():
-    """Build or rebuild the skin strings. A damaged document is kept and reported, never replaced."""
-    require_batch()
+    """Build or rebuild the skin strings. A damaged file is kept and reported, never replaced."""
+    require_skin()
     slots, adapters = skin_config()
     with locked():
-        raw = skin_get(CONFIG)
-        if raw:
+        raw = read_raw()
+        if raw is not None:
             try:
                 doc = parse(raw)
             except Malformed:
-                skin_set_many({name: value for name, value in {REJECTED: raw, APPLIED: '', STATUS: 'damaged'}.items()
-                               if skin_get(name) != value})
+                changed = {name: value for name, value in {APPLIED: '', STATUS: 'damaged'}.items()
+                           if skin_get(name) != value}
+                if changed:
+                    if APPLIED in changed:
+                        skin_set(APPLIED, '')
+                    if STATUS in changed:
+                        skin_set(STATUS, 'damaged')
+                    if any(skin_get(name) != value for name, value in changed.items()):
+                        raise ConfigError('Kodi did not save the Starlight Home settings.')
                 return 'damaged'
         else:
             doc = default_config()
             doc['rev'] = 1
-        structural = publish(doc, adapters, slots, not raw)
+            write_atomic(config_path(), dumps(doc))
+        structural = publish(doc, adapters, slots)
     mark_reload(structural)
     return 'ok'
 
 
 def reset(raw):
-    """Replace the damaged text the user confirmed with the defaults. The old text stays in Rejected."""
-    require_batch()
+    """Replace the damaged file the user confirmed with defaults. The old file stays in home.json.rejected."""
+    require_skin()
     slots, adapters = skin_config()
     with locked():
-        if skin_get(CONFIG) != raw:
+        current = read_raw()
+        if current is None or current != raw:
             raise ConfigError('The Home settings changed. Nothing was reset.')
+        old_bytes = config_path().read_bytes()
         doc = default_config()
         doc['rev'] = 1
-        structural = publish(doc, adapters, slots, True, {REJECTED: raw})
+        write_atomic(rejected_path(), old_bytes)
+        write_atomic(config_path(), dumps(doc))
+        structural = publish(doc, adapters, slots)
     mark_reload(structural)
 
 

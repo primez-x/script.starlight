@@ -4,18 +4,19 @@ Full list: /home/user/task-scratch/starlight-remediation-20261026/config-remedia
 Second review: /home/user/task-scratch/starlight-remediation-20261026/config-review2-remediation/failure-inventory.md.
 Manifest: a registry call to the skin plugin; a v1 or damaged manifest accepted; a bad manifest that
 writes or clears the projection; an adapter shown while the required add-on is disabled or removed;
-unchanged repair that batches or reloads; a stored native Board projected unsupported.
+unchanged repair that writes or reloads; a stored native Board projected unsupported.
 Identity: native Live TV and Radio pages, native music pages, or a custom hub kept over the page in view.
 Editors: Hide or Show that reverses the chosen action; icon names without art; validation text lost.
 Reload: a pending Home reload queued after a successful window or path navigation.
 Writes: unquoted quotes, backslashes, commas, parentheses, Unicode, and literal INFO or
-LOCALIZE text in the batch payload; per-field writes (any Skin.SetString or Skin.Reset);
-dispatch without the skinsettingsbatch core feature; a wrong skin owner that the native
-side rejects; a write that reads back different; more than one mutation per publish.
-Documents: empty, not JSON, wrong version, boolean or negative revision, duplicate ids,
+LOCALIZE text in Skin.SetString; Skin.SetStrings used instead of stock Skin.SetString/Skin.Reset;
+atomic file write failure damaging home.json or leaving temp files; interrupted projection leaving
+Applied set; wrong skin changing settings; a write that reads back different; unchanged repair
+calling builtins.
+Documents: empty, invalid UTF-8, not JSON, wrong version, boolean or negative revision, duplicate ids,
 unknown keys, bad icons, bad actions, bad sources, executable or traversal paths.
 Commit: lock held by another process; lock held during dialog input; edit from stale
-state; two stable-id edits; removed target; failure before the batch; interrupted old
+state; two stable-id edits; removed target; failure before projection; interrupted old
 state with Applied empty; stale tail keys; capacity file missing or invalid; no write
 after cancel.
 Model: hide and show lose submenus; enabled count above the slot limit; disabled entries
@@ -180,6 +181,7 @@ class World:
         self.tmp = Path(tempfile.mkdtemp())
         case.addCleanup(shutil.rmtree, self.tmp, True)
         (self.tmp / 'temp').mkdir()
+        (self.tmp / 'profile' / 'addon_data' / 'script.starlight').mkdir(parents=True)
         (self.tmp / 'skin' / 'resources').mkdir(parents=True)
         (self.tmp / 'skin' / 'media' / 'icons').mkdir(parents=True)
         for name in ICONS:
@@ -189,7 +191,6 @@ class World:
         self.write_manifest()
         self.strings, self.calls, self.count = {}, [], 0
         self.fail_at, self.drop, self.mangle = None, set(), set()
-        self.batches, self.native_skin = [], 'skin.starlight'
         self.dialog, self.directories, self.listitem = Script(), {}, None
         xbmc, gui = sys.modules['xbmc'], sys.modules['xbmcgui']
         xbmc.executebuiltin = self.builtin
@@ -203,8 +204,7 @@ class World:
         vfs.translatePath = self.translate
         vfs.listdir = lambda path: ([], sorted(os.listdir(path)))
         sys.modules['xbmcvfs'] = vfs
-        self.kodi.conditions.update({'System.HasCoreFeature(contentoffset)', 'Window.IsActive(home)',
-                                     'System.HasCoreFeature(skinsettingsbatch)', 'System.AddonIsEnabled(%s)' % PKC})
+        self.kodi.conditions.update({'Window.IsActive(home)', 'System.AddonIsEnabled(%s)' % PKC})
         self.kodi.responses.update({
             'Files.GetDirectory': self.get_directory,
             'GUI.ActivateWindow': {'result': 'OK'}, 'Player.Open': {'result': 'OK'},
@@ -212,10 +212,33 @@ class World:
         })
 
     def translate(self, path):
-        for prefix, folder in (('special://skin/', 'skin'), ('special://temp/', 'temp')):
+        for prefix, folder in (('special://skin/', 'skin'), ('special://temp/', 'temp'),
+                               ('special://profile/', 'profile')):
             if path.startswith(prefix):
                 return str(self.tmp / folder / path[len(prefix):])
         raise AssertionError('unexpected path ' + path)
+
+    def config_file(self):
+        return self.tmp / 'profile' / 'addon_data' / 'script.starlight' / 'home.json'
+
+    def rejected_file(self):
+        return self.tmp / 'profile' / 'addon_data' / 'script.starlight' / 'home.json.rejected'
+
+    def raw(self):
+        path = self.config_file()
+        return path.read_text(encoding='utf-8') if path.exists() else ''
+
+    def write_raw(self, content):
+        path = self.config_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding='utf-8')
+
+    def rejected(self):
+        path = self.rejected_file()
+        return path.read_text(encoding='utf-8') if path.exists() else ''
 
     def capacity(self, value):
         """Write the raw manifest text, valid or not."""
@@ -249,35 +272,32 @@ class World:
             raise RuntimeError('simulated process failure')
         self.calls.append(command)
         function, params = split_exec(command)
-        if function in ('skin.setstring', 'skin.reset'):
-            raise AssertionError('Per-field skin writes are removed: ' + command)
         if function == 'skin.setstrings':
+            raise AssertionError('Custom Skin.SetStrings batch builtin is removed: ' + command)
+        if function == 'skin.setstring':
             if wait is not True:
                 raise AssertionError('Skin writes must wait')
-            if 'System.HasCoreFeature(skinsettingsbatch)' not in self.kodi.conditions:
-                raise AssertionError('Skin.SetStrings needs the skinsettingsbatch core feature')
             if len(params) != 2:
-                raise AssertionError('Skin.SetStrings takes an owner and one JSON object')
-            owner, values = params[0], json.loads(params[1])
-            if not all(isinstance(value, str) for value in values.values()):
-                raise AssertionError('Skin.SetStrings values are strings')
-            self.batches.append((owner, values))
-            if owner != self.native_skin:
-                return  # The native owner check is authoritative: nothing changes.
-            for name, value in values.items():
-                key = name.lower()
-                if key in self.drop:
-                    continue
-                if value:
-                    self.strings[key] = value + ('x' if key in self.mangle else '')
-                else:
-                    self.strings.pop(key, None)
+                raise AssertionError('Skin.SetString takes name and value')
+            key = params[0].lower()
+            if key in self.drop:
+                return
+            self.strings[key] = params[1] + ('x' if key in self.mangle else '')
+        elif function == 'skin.reset':
+            if wait is not True:
+                raise AssertionError('Skin writes must wait')
+            if len(params) != 1:
+                raise AssertionError('Skin.Reset takes one name')
+            key = params[0].lower()
+            if key in self.drop:
+                return
+            self.strings.pop(key, None)
 
     def skin(self, name):
         return self.strings.get(name.lower(), '')
 
     def doc(self):
-        return json.loads(self.skin('Starlight.Config'))
+        return json.loads(self.raw())
 
     def put(self, name, value):
         self.strings[name.lower()] = value
@@ -353,10 +373,11 @@ class ModelTests(ConfigCase):
             doc['widgets'][1]['source'] = {'kind': 'native', 'path': path, 'media': 'video'}
             doc['widgets'][1]['title'] = 'Français "x"'
         self.config.commit(edit)
-        raw = self.w.skin('Starlight.Config')
+        raw = self.w.raw()
         self.assertTrue(raw.isascii())
         self.assertNotIn(', ', raw)
         self.assertNotIn(': ', raw)
+        self.assertEqual(self.w.skin('Starlight.Config'), '')
         self.assertEqual(self.w.skin('Home.Widget.2.Path'), path)
         self.assertEqual(self.w.skin('Home.Widget.2.Target'), 'videos')
         self.assertEqual(self.w.skin('Home.Widget.2.BoardMode'), 'native')
@@ -375,49 +396,55 @@ class ModelTests(ConfigCase):
             self.assertEqual(self.w.skin('Hub.1.Label'), expected)
             self.assertEqual(self.w.doc()['hubs'][0]['label'], expected)
 
-    def test_one_batch_publishes_document_keys_applied_status_and_legacy_clears(self):
+    def test_stock_builtins_clear_applied_first_and_set_applied_last(self):
         self.w.put('Home.Movies.Layout', 'poster')
         self.config.repair()
-        self.assertEqual(len(self.w.calls), 1)
-        owner, values = self.w.batches[0]
-        self.assertEqual(owner, 'skin.starlight')
-        self.assertEqual(self.w.calls[0].split('(')[0], 'Skin.SetStrings')
-        for name in ('Starlight.Config', 'Hub.1.Label', 'Home.Widget.1.State', 'Starlight.Config.Applied',
-                     'Starlight.Config.Status', 'Home.Movies.Layout'):
-            self.assertIn(name, values)
-        self.assertEqual((values['Starlight.Config.Status'], values['Home.Movies.Layout']), ('ready', ''))
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
+        self.assertEqual(self.w.skin('Home.Movies.Layout'), '')
+        self.assertEqual(self.w.skin('Starlight.Config'), '')
+        self.assertTrue(all(call.startswith(('Skin.SetString(', 'Skin.Reset(')) for call in self.w.calls))
+        self.assertTrue(self.w.calls[-1].startswith('Skin.SetString("Starlight.Config.Applied",'))
         self.w.calls.clear()
         self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
-        self.assertEqual(len(self.w.calls), 1)
-        self.assertEqual(set(self.w.batches[-1][1]), {'Starlight.Config', 'Hub.1.Label', 'Starlight.Config.Applied'})
+        self.assertEqual(self.w.calls[0], 'Skin.Reset("Starlight.Config.Applied")')
+        self.assertEqual(self.w.calls[1], 'Skin.SetString("Hub.1.Label","Films")')
+        self.assertEqual(self.w.calls[2], 'Skin.SetString("Starlight.Config.Applied","2")')
+        self.assertEqual(len(self.w.calls), 3)
 
-    def test_no_intermediate_empty_applied_in_a_successful_commit(self):
+    def test_atomic_file_write_failure_keeps_old_file_and_writes_no_skin_strings(self):
         self.config.repair()
-        self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
-        self.assertEqual(self.w.batches[-1][1]['Starlight.Config.Applied'], str(self.w.doc()['rev']))
-        self.assertTrue(all(values.get('Starlight.Config.Applied') for owner, values in self.w.batches))
+        before_raw = self.w.raw()
+        before_strings = dict(self.w.strings)
+        self.w.calls.clear()
+        real_replace = os.replace
 
-    def test_batch_is_required_before_any_dispatch(self):
-        self.w.kodi.conditions.discard('System.HasCoreFeature(skinsettingsbatch)')
-        with self.assertRaises(self.config.ConfigError) as caught:
-            self.config.repair()
-        self.assertIn('Update Kodi', str(caught.exception))
-        for call in (lambda: self.config.commit(lambda doc: None), lambda: self.config.reset('')):
+        def fail_replace(src, dst):
+            raise OSError('disk full')
+        os.replace = fail_replace
+        try:
+            with self.assertRaises(self.config.ConfigError):
+                self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        finally:
+            os.replace = real_replace
+        self.assertEqual(self.w.raw(), before_raw)
+        self.assertEqual(self.w.strings, before_strings)
+        self.assertEqual(self.w.calls, [])
+        leftovers = list(self.w.config_file().parent.glob('*.tmp'))
+        self.assertEqual(leftovers, [])
+
+    def test_wrong_skin_is_rejected_before_any_file_or_skin_write(self):
+        self.config.repair()
+        before_raw = self.w.raw()
+        before_strings = dict(self.w.strings)
+        self.w.calls.clear()
+        self.w.skin_id = 'skin.arctic.fuse.3'
+        for call in (self.config.repair, lambda: self.config.commit(lambda doc: doc['hubs'][0].update(label='Films')),
+                     lambda: self.config.reset(before_raw)):
             with self.assertRaises(self.config.ConfigError):
                 call()
+        self.assertEqual(self.w.raw(), before_raw)
+        self.assertEqual(self.w.strings, before_strings)
         self.assertEqual(self.w.calls, [])
-        self.assertEqual(self.w.strings, {})
-
-    def test_wrong_owner_is_rejected_natively_and_nothing_changes(self):
-        self.config.repair()
-        before = dict(self.w.strings)
-        self.config.require_batch = lambda: None  # The helper guard passed; the skin changed meanwhile.
-        self.w.native_skin = 'skin.arctic.fuse.3'
-        with self.assertRaises(self.config.ConfigError):
-            self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
-        self.assertEqual(self.w.strings, before)
-        self.assertEqual(self.w.batches[-1][0], 'skin.starlight')
 
     def test_mismatched_readback_fails_and_a_repair_heals(self):
         self.config.repair()
@@ -430,13 +457,14 @@ class ModelTests(ConfigCase):
 
     def test_dropped_write_fails(self):
         self.config.repair()
-        self.w.drop.add('starlight.config')
+        self.w.drop.add('hub.1.label')
         with self.assertRaises(self.config.ConfigError):
             self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
 
     def test_malformed_documents_are_rejected_and_preserved(self):
         good = self.config.default_config()
-        cases = ['not json', '[]', '{}', json.dumps(dict(good, v=2)), json.dumps(dict(good, rev=True)),
+        cases = ['not json', '[]', '{}', '', b'\xff\xfe\x00broken',
+                 json.dumps(dict(good, v=2)), json.dumps(dict(good, rev=True)),
                  json.dumps(dict(good, rev=-1)), json.dumps(dict(good, extra=1)),
                  json.dumps(dict(good, hubs=good['hubs'] + good['hubs'])),
                  json.dumps(dict(good, hubs=[dict(good['hubs'][0], icon='../x')])),
@@ -447,38 +475,47 @@ class ModelTests(ConfigCase):
                  json.dumps(dict(good, widgets=[dict(good['widgets'][0], source={'kind': 'native', 'path': 'script://x', 'media': 'video'})]))]
         for raw in cases:
             self.w.strings.clear()
-            self.w.put('Starlight.Config', raw)
+            self.w.write_raw(raw)
             self.w.put('Starlight.Config.Applied', '3')
             self.w.put('Starlight.Config.Status', 'ready')
-            self.assertEqual(self.config.repair(), 'damaged', raw)
-            self.assertEqual(self.w.skin('Starlight.Config.Rejected'), raw)
-            self.assertEqual(self.w.skin('Starlight.Config'), raw)
+            self.w.calls.clear()
+            self.assertEqual(self.config.repair(), 'damaged', repr(raw))
+            expected_bytes = raw if isinstance(raw, bytes) else raw.encode('utf-8')
+            self.assertEqual(self.w.config_file().read_bytes(), expected_bytes)
             self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
             self.assertEqual(self.w.skin('Starlight.Config.Status'), 'damaged')
-            self.assertEqual(len(self.w.batches[-1][1]), 3)
+            self.assertEqual(len(self.w.calls), 2)
             with self.assertRaises(self.config.ConfigError):
                 self.config.commit(lambda doc: None)
-            self.assertEqual(self.w.skin('Starlight.Config'), raw)
+            self.assertEqual(self.w.config_file().read_bytes(), expected_bytes)
 
-    def test_reset_requires_the_exact_raw_text(self):
-        self.w.put('Starlight.Config', 'broken')
+    def test_reset_requires_the_exact_raw_text_and_copies_bytes_to_rejected(self):
+        self.w.write_raw(b'\xffbroken')
         self.assertEqual(self.config.repair(), 'damaged')
-        self.w.put('Starlight.Config', 'broken again')
+        raw_first = self.config.read_raw()
+        self.w.write_raw('broken again')
         with self.assertRaises(self.config.ConfigError):
-            self.config.reset('broken')
-        self.assertEqual(self.w.skin('Starlight.Config'), 'broken again')
+            self.config.reset(raw_first)
+        self.assertEqual(self.w.raw(), 'broken again')
         self.config.reset('broken again')
-        self.assertEqual(self.w.skin('Starlight.Config.Rejected'), 'broken again')
+        self.assertEqual(self.w.rejected(), 'broken again')
         self.assertEqual(len(self.w.doc()['hubs']), 5)
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
         self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
+        # Binary-corrupt file also survives reset cleanly into home.json.rejected.
+        self.w.write_raw(b'\xff\xfeinvalid')
+        self.assertEqual(self.config.repair(), 'damaged')
+        self.config.reset(self.config.read_raw())
+        self.assertEqual(self.w.rejected_file().read_bytes(), b'\xff\xfeinvalid')
+        self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
 
-    def test_automatic_repair_keeps_the_damaged_text_and_never_resets(self):
-        self.w.put('Starlight.Config', 'broken')
+    def test_automatic_repair_keeps_the_damaged_file_and_never_resets(self):
+        self.w.write_raw('broken')
+        self.w.calls.clear()
         for attempt in range(3):
             self.assertEqual(self.config.repair(), 'damaged')
-        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
-        self.assertEqual(len(self.w.batches), 1)
+        self.assertEqual(self.w.raw(), 'broken')
+        self.assertEqual(len(self.w.calls), 1)
 
     def test_capacity_file_is_required(self):
         good = {'v': 2, 'hub_slots': 10, 'widget_slots': 18, 'adapters': []}
@@ -566,7 +603,8 @@ class ModelTests(ConfigCase):
     def test_bad_manifest_raises_a_useful_error_and_keeps_the_projection(self):
         self.config.repair()
         self.config.flush()
-        keep, batches = dict(self.w.strings), len(self.w.batches)
+        self.w.calls.clear()
+        keep = dict(self.w.strings)
         trending = default_adapters()[4]
         bad = {
             'unknown field': dict(trending, extra=1),
@@ -590,14 +628,14 @@ class ModelTests(ConfigCase):
                     call()
                 self.assertIn('configuration.json', str(caught.exception), name)
             self.assertEqual(self.w.strings, keep, name)
-            self.assertEqual(len(self.w.batches), batches, name)
+            self.assertEqual(self.w.calls, [], name)
         for shape in ('[]', json.dumps({'v': 2, 'hub_slots': 10, 'widget_slots': 18, 'adapters': {}}),
                       json.dumps({'v': 2, 'hub_slots': 10, 'widget_slots': 18, 'adapters': [1]}), '{'):
             self.w.capacity(shape)
             with self.assertRaises(self.config.ConfigError, msg=shape):
                 self.config.repair()
             self.assertEqual(self.w.strings, keep)
-        self.assertEqual(len(self.w.batches), batches)
+        self.assertEqual(self.w.calls, [])
 
     def test_v1_manifest_has_no_fallback(self):
         self.w.capacity({'v': 1, 'hub_slots': 10, 'widget_slots': 18})
@@ -606,13 +644,11 @@ class ModelTests(ConfigCase):
                 call()
         self.assertEqual(self.w.calls, [])
 
-    def test_unchanged_repair_issues_no_batch_and_no_reload(self):
+    def test_unchanged_repair_issues_no_writes_and_no_reload(self):
         self.repair_home()
-        batches = len(self.w.batches)
         for _ in range(3):
             self.assertEqual(self.config.repair(), 'ok')
             self.config.flush()
-        self.assertEqual(len(self.w.batches), batches)
         self.assertEqual(self.w.calls, [])
 
     def test_required_addon_install_disable_and_removal_recover_without_a_document_edit(self):
@@ -665,23 +701,26 @@ class ModelTests(ConfigCase):
         self.assertEqual(self.w.skin('Home.Widget.5.Id'), 'livetv')
         self.assertEqual(len(self.w.doc()['hubs']), 5)
 
-    def test_native_board_projects_ready_regardless_of_contentoffset(self):
+    def test_native_board_projects_ready_with_plugin_split_urls(self):
         self.config.repair()
+        path = 'videodb://movies/sets/?x=1&y=2'
         self.config.commit(lambda doc: doc['widgets'][1].update(
-            layout='board', source={'kind': 'native', 'path': 'videodb://movies/sets/', 'media': 'video'}))
+            layout='board', source={'kind': 'native', 'path': path, 'media': 'video'}))
         self.config.flush()
-        want = {name: self.w.skin('Home.Widget.2.' + name) for name in ('State', 'Path', 'Target', 'BoardMode', 'Layout')}
-        self.assertEqual(want, {'State': 'ready', 'Path': 'videodb://movies/sets/', 'Target': 'videos',
-                                'BoardMode': 'native', 'Layout': 'board'})
-        for feature in (False, True, False):
-            (self.w.kodi.conditions.add if feature else self.w.kodi.conditions.discard)('System.HasCoreFeature(contentoffset)')
-            self.w.calls.clear()
-            self.config.repair()
-            self.config.flush()
-            self.assertEqual(self.w.calls, [], feature)
-            self.config.commit(lambda doc: self.hub(doc, 'movies').update(label='Films %s' % feature))
-            self.assertEqual({name: self.w.skin('Home.Widget.2.' + name) for name in want}, want, feature)
-            self.assertEqual(self.w.doc()['widgets'][1]['layout'], 'board')
+        encoded = 'videodb%3A%2F%2Fmovies%2Fsets%2F%3Fx%3D1%26y%3D2'
+        want = {
+            'State': 'ready', 'Path': path, 'Target': 'videos', 'BoardMode': 'native', 'Layout': 'board',
+            'FeaturePath': 'plugin://skin.starlight/?source=native&part=feature&media=video&path=' + encoded,
+            'TilesPath': 'plugin://skin.starlight/?source=native&part=tiles&media=video&path=' + encoded,
+        }
+        self.assertEqual({name: self.w.skin('Home.Widget.2.' + name) for name in want}, want)
+        self.w.calls.clear()
+        self.config.repair()
+        self.config.flush()
+        self.assertEqual(self.w.calls, [])
+        self.config.commit(lambda doc: self.hub(doc, 'movies').update(label='Films'))
+        self.assertEqual({name: self.w.skin('Home.Widget.2.' + name) for name in want}, want)
+        self.assertEqual(self.w.doc()['widgets'][1]['layout'], 'board')
 
     def test_adapter_board_without_split_parts_stays_unsupported(self):
         self.w.put('Home.Episodes.Layout', 'board')
@@ -693,12 +732,12 @@ class ModelTests(ConfigCase):
     def test_new_incompatible_board_is_rejected_before_any_write(self):
         self.config.repair()
         self.w.calls.clear()
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         for edit in (lambda doc: doc['widgets'][1].update(layout='board'),
                      lambda doc: doc['widgets'][0].update(source={'kind': 'adapter', 'id': 'movies'})):
             with self.assertRaises(self.config.ConfigError):
                 self.config.commit(edit)
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
         self.assertEqual(self.w.calls, [])
 
     def test_board_capability_is_one_function_for_model_and_editor(self):
@@ -708,8 +747,6 @@ class ModelTests(ConfigCase):
         self.assertFalse(self.config.board_capable({'kind': 'adapter', 'id': 'movies'}, adapters))
         self.assertFalse(self.config.board_capable({'kind': 'adapter', 'id': 'gone'}, adapters))
         self.assertTrue(self.config.board_capable(native, adapters))
-        self.w.kodi.conditions.discard('System.HasCoreFeature(contentoffset)')
-        self.assertFalse(self.config.board_capable(native, adapters))
         self.assertFalse(hasattr(self.ui(), 'board_ok'))
 
     def test_old_layout_choices_migrate_once_and_old_keys_go(self):
@@ -726,10 +763,9 @@ class ModelTests(ConfigCase):
         for name in ('Continue', 'Movies', 'Next', 'Episodes'):
             self.assertEqual(self.w.skin('Home.%s.Layout' % name), '')
 
-    def test_old_keys_stay_when_the_native_batch_is_rejected(self):
+    def test_old_keys_stay_when_skin_is_not_starlight(self):
         self.w.put('Home.Continue.Layout', 'hero')
-        self.config.require_batch = lambda: None
-        self.w.native_skin = 'skin.other'
+        self.w.skin_id = 'skin.other'
         with self.assertRaises(self.config.ConfigError):
             self.config.repair()
         self.assertEqual(self.w.skin('Home.Continue.Layout'), 'hero')
@@ -760,22 +796,24 @@ class ModelTests(ConfigCase):
 
 
 class CommitTests(ConfigCase):
-    def test_failure_before_the_batch_keeps_the_old_document_and_applied(self):
+    def test_interrupted_projection_leaves_applied_empty_and_repair_heals(self):
         self.config.repair()
-        before, rev = self.w.skin('Starlight.Config'), self.w.doc()['rev']
-        self.w.count, self.w.fail_at = 0, 1
+        self.w.count, self.w.fail_at = 0, 2
         with self.assertRaises(RuntimeError):
             self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
-        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(rev))
-        self.assertEqual(self.w.skin('Hub.1.Label'), 'Movies')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '')
+        self.assertEqual(self.w.doc()['hubs'][0]['label'], 'Films')
+        self.w.fail_at = None
+        self.assertEqual(self.config.repair(), 'ok')
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), str(self.w.doc()['rev']))
 
     def test_repair_heals_an_interrupted_old_state(self):
         self.config.repair()
         doc = self.w.doc()
         doc['hubs'][0].update(label='Films', icon='home')
         doc['rev'] += 1
-        self.w.put('Starlight.Config', self.config.dumps(doc))
+        self.w.write_raw(self.config.dumps(doc))
         self.w.put('Starlight.Config.Applied', '')
         self.config.repair()
         self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
@@ -823,13 +861,13 @@ class CommitTests(ConfigCase):
 
     def test_invalid_edit_result_is_refused(self):
         self.config.repair()
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         for edit in (lambda doc: doc['hubs'][0].update(icon='nope/../x'),
                      lambda doc: doc['hubs'][0].update(action={'t': 'builtin', 'c': 'Quit()'}),
                      lambda doc: doc['hubs'][0].update(label='')):
             with self.assertRaises(self.config.ConfigError):
                 self.config.commit(edit)
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
 
 
 class ValidationTests(ConfigCase):
@@ -1111,10 +1149,10 @@ class HubEditorTests(ConfigCase):
         self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
 
     def test_cancelled_name_writes_nothing(self):
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.w.calls.clear()
         self.edit('Movies', 'Name', inputs=[''])
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
         self.assertEqual(self.w.calls, [])
 
     def test_icon_choice_is_limited_to_skin_icons(self):
@@ -1200,13 +1238,13 @@ class HubEditorTests(ConfigCase):
         self.assertTrue(hub['enabled'])
 
     def test_cancel_at_each_add_stage_writes_nothing(self):
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.w.calls.clear()
         self.edit('Add hub')
         self.edit('Add hub', inputs=['Control'])
         self.edit('Add hub', 'Starlight page', 'Settings', inputs=['Control'])
         self.edit('Add hub', 'Starlight page', inputs=['Control'])
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
         self.assertEqual(self.w.calls, [])
 
     def test_removed_hub_during_edit_is_reported_and_other_edit_stays(self):
@@ -1246,15 +1284,14 @@ class HubEditorTests(ConfigCase):
         self.assertEqual(len(self.hub(self.w.doc(), 'music')['subs']), 30)
 
     def test_back_levels_leave_without_writes(self):
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.edit('Movies', -1, -1)
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
 
     def test_damaged_document_is_kept_reported_and_never_prompts(self):
-        self.w.put('Starlight.Config', 'broken')
+        self.w.write_raw('broken')
         self.edit('Movies', 'Name', inputs=['Films'])
-        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
-        self.assertEqual(self.w.skin('Starlight.Config.Rejected'), 'broken')
+        self.assertEqual(self.w.raw(), 'broken')
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'damaged')
         self.assertEqual(self.w.dialog.asked, [])
         self.assertEqual(len(self.w.dialog.notices), 1)
@@ -1289,12 +1326,10 @@ class WidgetEditorTests(ConfigCase):
         self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Hero'])
         self.edit('Continue watching', 'Layout')
         self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Board', 'Hero'])
-        self.w.kodi.conditions.discard('System.HasCoreFeature(contentoffset)')
-        self.w.set_adapters()
         self.config.commit(lambda doc: doc['widgets'][1].update(
             source={'kind': 'native', 'path': 'videodb://movies/sets/', 'media': 'video'}))
         self.edit('Recently added movies', 'Layout')
-        self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Hero'])
+        self.assertEqual([i for h, i in self.w.dialog.seen if h == 'Layout'][-1], ['Row', 'Board', 'Hero'])
 
     def test_shape_is_offered_only_for_row(self):
         def menu(title):
@@ -1401,7 +1436,7 @@ class WidgetEditorTests(ConfigCase):
     def test_cancel_at_each_chooser_stage_writes_nothing(self):
         self.w.directories['videodb://'] = [{'label': 'Recently added movies', 'file': 'videodb://movies/', 'filetype': 'directory'}]
         self.w.directories['videodb://movies/'] = []
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.w.calls.clear()
         self.edit('Add widget')
         self.edit('Add widget', 'Video library')
@@ -1409,7 +1444,7 @@ class WidgetEditorTests(ConfigCase):
         self.edit('Add widget', 'Video library', 'Recently added movies', 'Use this folder')
         self.edit('Add widget', 'Video library', 'Recently added movies', -1, -1, -1)
         self.edit('Add widget', 'Starlight sources', -1, -1)
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
         self.assertEqual(self.w.calls, [])
 
     def test_back_moves_to_the_parent_level(self):
@@ -1576,18 +1611,18 @@ class PinTests(ConfigCase):
         self.assertNotIn('Home widget', choices)
 
     def test_unsafe_path_is_refused(self):
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.pin(self.item('script://evil', False, 'Bad'), 'Music')
         self.pin(self.item('smb://host/x', True, 'Bad'), 'Home widget')
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
         self.assertEqual(len(self.w.dialog.notices), 2)
 
     def test_cancel_at_each_pin_stage_writes_nothing(self):
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.pin(self.item('musicdb://albums/', True, 'Albums'))
         self.pin(self.item('musicdb://albums/', True, 'Albums'), 'Hub submenu')
         self.pin(self.item('plugin://plugin.audio.x/?d=1', True, 'Mix'), 'Home widget')
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
 
     def test_pin_with_no_enabled_hub_is_a_message(self):
         self.config.commit(lambda doc: doc['hubs'].clear())
@@ -1723,19 +1758,19 @@ class DispatchTests(ConfigCase):
 
     def test_config_repair_never_prompts_and_reset_confirms(self):
         default = importlib.import_module('default')
-        self.w.put('Starlight.Config', 'broken')
+        self.w.write_raw('broken')
         default.dispatch(['config.repair'])
         default.dispatch(['config.repair'])
-        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
+        self.assertEqual(self.w.raw(), 'broken')
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'damaged')
         self.assertEqual(self.w.dialog.asked, [])
         default.dispatch(['config.reset'])
         self.assertEqual(len(self.w.dialog.asked), 1)
-        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
+        self.assertEqual(self.w.raw(), 'broken')
         self.w.dialog.answer('yesno', True)
         default.dispatch(['config.reset'])
         self.assertEqual(len(self.w.doc()['hubs']), 5)
-        self.assertEqual(self.w.skin('Starlight.Config.Rejected'), 'broken')
+        self.assertEqual(self.w.rejected(), 'broken')
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
 
     def test_config_arguments_are_checked(self):
@@ -1822,13 +1857,11 @@ class ReviewCorrectionsTests(ConfigCase):
 
     def test_board_source_change_requires_a_layout_choice(self):
         self.repair_home()
-        before = self.w.skin('Starlight.Config')
-        self.w.kodi.conditions.discard('System.HasCoreFeature(contentoffset)')
-        self.w.directories['videodb://'] = []
-        self.w.dialog.answer('select', 'Continue watching', 'Source', 'Video library',
-                             'Use this folder', -1, -1, -1)
+        before = self.w.raw()
+        self.w.dialog.answer('select', 'Continue watching', 'Source', 'Starlight sources',
+                             'Recently added movies', -1, -1, -1)
         self.ui().run('config.widgets', {})
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
 
     def test_incomplete_projection_is_repaired_before_open(self):
         self.repair_home()
@@ -2076,8 +2109,9 @@ class FocusTests(ConfigCase):
         self.assertEqual(self.focus('home', '', ['11100'], ''), ('home', ''))
 
     def test_missing_or_damaged_documents_do_nothing(self):
-        self.w.put('Starlight.Config', 'broken')
+        self.w.write_raw('broken')
         self.assertEqual(self.focus('home', '', ['videos'], 'videodb://movies/titles/'), ('home', ''))
+        self.w.config_file().unlink()
         self.w.strings.clear()
         self.assertEqual(self.focus('home', '', ['videos'], 'videodb://movies/titles/'), ('home', ''))
 
@@ -2085,7 +2119,7 @@ class FocusTests(ConfigCase):
 class ResetTests(ConfigCase):
     def setUp(self):
         super().setUp()
-        self.w.put('Starlight.Config', 'broken')
+        self.w.write_raw('broken')
         self.config.repair()
 
     def reset(self, *answers):
@@ -2093,39 +2127,39 @@ class ResetTests(ConfigCase):
         self.ui().run('config.reset', {})
 
     def test_declined_reset_changes_nothing_and_never_repeats(self):
-        batches = len(self.w.batches)
+        self.w.calls.clear()
         self.reset(False)
         self.assertEqual(len(self.w.dialog.asked), 1)
         self.config.repair()
         self.ui().run('config.repair', {})
         self.assertEqual(len(self.w.dialog.asked), 1)
-        self.assertEqual(self.w.skin('Starlight.Config'), 'broken')
-        self.assertEqual(len(self.w.batches), batches)
+        self.assertEqual(self.w.raw(), 'broken')
+        self.assertEqual(self.w.calls, [])
 
     def test_confirmed_reset_replaces_the_exact_raw_text_and_keeps_it(self):
         self.reset(True)
         self.assertEqual(len(self.w.doc()['hubs']), 5)
-        self.assertEqual(self.w.skin('Starlight.Config.Rejected'), 'broken')
+        self.assertEqual(self.w.rejected(), 'broken')
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
 
     def test_raw_text_changed_while_asking_is_not_replaced(self):
         original = self.w.dialog.yesno
 
         def change_then_confirm(*args, **kwargs):
-            self.w.put('Starlight.Config', 'someone else fixed or changed this')
+            self.w.write_raw('someone else fixed or changed this')
             return True
         self.w.dialog.yesno = change_then_confirm
         self.ui().run('config.reset', {})
         self.w.dialog.yesno = original
-        self.assertEqual(self.w.skin('Starlight.Config'), 'someone else fixed or changed this')
+        self.assertEqual(self.w.raw(), 'someone else fixed or changed this')
         self.assertEqual(len(self.w.dialog.notices), 1)
 
     def test_reset_of_healthy_settings_is_refused(self):
         self.reset(True)
         asked = len(self.w.dialog.asked)
-        before = self.w.skin('Starlight.Config')
+        before = self.w.raw()
         self.reset(True)
-        self.assertEqual(self.w.skin('Starlight.Config'), before)
+        self.assertEqual(self.w.raw(), before)
         self.assertEqual(len(self.w.dialog.asked), asked)
         self.assertEqual(len(self.w.dialog.notices), 1)
 
