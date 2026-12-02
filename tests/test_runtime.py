@@ -178,7 +178,7 @@ class ActionTests(RuntimeCase):
 
     def test_like_and_radio_routes(self):
         actions = self.module('actions')
-        actions.run('spotify.like', {})
+        actions.run('music.like', {})
         actions.run('spotify.radio', {})
         self.assertEqual(self.kodi.builtins, [
             'NotifyAll(plugin.audio.spotifykodiconnect,Other.ToggleLike)',
@@ -460,12 +460,35 @@ class ProviderContractTests(RuntimeCase):
         self.assertEqual(self.home.getProperty('Starlight.Search.Recent'), '["dune"]')
 
 
+class LikeProviderTests(RuntimeCase):
+    def setUp(self):
+        super().setUp()
+        self.kodi.conditions.add('Player.HasAudio')
+
+    def test_youtube_music_track_toggles_through_ytm4k(self):
+        self.kodi.conditions.add('System.HasAddon(plugin.audio.ytm4k)')
+        self.home.setProperty('YTM4K.CurrentTrackId', 'dQw4w9WgXcQ')
+        self.module('actions').run('music.like', {})
+        self.assertEqual(self.kodi.builtins, ['NotifyAll(plugin.audio.ytm4k,Other.ToggleLike)'])
+
+    def test_track_without_a_like_service_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.module('actions').run('music.like', {})
+        self.assertFalse(self.kodi.builtins)
+
+    def test_missing_provider_add_on_is_rejected(self):
+        self.home.setProperty('YTM4K.CurrentTrackId', 'dQw4w9WgXcQ')
+        with self.assertRaises(ValueError):
+            self.module('actions').run('music.like', {})
+        self.assertFalse(self.kodi.builtins)
+
+
 class BoundaryTests(RuntimeCase):
     def test_command_specific_arguments_are_rejected(self):
         self.kodi.conditions.update({'Player.HasAudio', 'System.HasAddon(plugin.audio.spotifykodiconnect)'})
         self.home.setProperty('Spotify.CurrentTrackId', '0123456789ABCDEFGHIJKL')
         actions = self.module('actions')
-        for command, args in [('spotify.like', {'artistid': '0123456789ABCDEFGHIJKL'}),
+        for command, args in [('music.like', {'artistid': '0123456789ABCDEFGHIJKL'}),
                               ('music.album', {'artistid': '0123456789ABCDEFGHIJKL'})]:
             with self.assertRaises(ValueError):
                 actions.run(command, args)

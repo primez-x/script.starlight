@@ -9,7 +9,9 @@ from .kodi import home, join_names, positive_id, rpc, words
 
 SPOTIFY = 'plugin://plugin.audio.spotifykodiconnect/'
 ARTIST_ROUTES = ('browse_artist_everything', 'browse_artist_just_albums_and_singles')
-COMMANDS = ('spotify.like', 'spotify.playlist', 'spotify.radio', 'spotify.follow',
+# Providers that publish <prefix>.CurrentTrackId and take Other.ToggleLike.
+LIKE_PROVIDERS = (('plugin.audio.spotifykodiconnect', 'Spotify'), ('plugin.audio.ytm4k', 'YTM4K'))
+COMMANDS = ('music.like', 'spotify.playlist', 'spotify.radio', 'spotify.follow',
             'music.artist', 'music.album')
 
 
@@ -124,6 +126,14 @@ def run(command, args):
     if not xbmc.getCondVisibility('Player.HasAudio'):
         raise ValueError('Start an audio track before this action.')
     window = home()
+    if command == 'music.like':
+        for addon, prefix in LIKE_PROVIDERS:
+            if window.getProperty(prefix + '.CurrentTrackId'):
+                if not xbmc.getCondVisibility('System.HasAddon(' + addon + ')'):
+                    raise ValueError('The music service of the current track is unavailable.')
+                xbmc.executebuiltin('NotifyAll(' + addon + ',Other.ToggleLike)')
+                return
+        raise ValueError('The current track has no like service.')
     track = window.getProperty('Spotify.CurrentTrackId')
     if command.startswith('music.') and not track:
         if args:
@@ -132,9 +142,7 @@ def run(command, args):
     if not xbmc.getCondVisibility('System.HasAddon(plugin.audio.spotifykodiconnect)'):
         raise ValueError('Spotify Kodi Connect is unavailable.')
     spotify_id(track)
-    if command == 'spotify.like':
-        xbmc.executebuiltin('NotifyAll(plugin.audio.spotifykodiconnect,Other.ToggleLike)')
-    elif command == 'spotify.playlist':
+    if command == 'spotify.playlist':
         xbmc.executebuiltin('RunPlugin(' + url('add_track_to_playlist', trackid=track) + ')')
     elif command == 'spotify.radio':
         music_window(url('browse_radio', trackid=track))

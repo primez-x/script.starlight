@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="1.1.0" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="2.0.0" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -15,10 +15,13 @@
   </extension>
   <extension point="xbmc.addon.metadata">
     <summary lang="en_GB">Home configuration, music, and Search for Starlight.</summary>
-    <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Routes music actions through Spotify Kodi Connect and ranks native library search results with optional Spotify and Plex sources.</description>
+    <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Sends Like to Spotify Kodi Connect or YTM4K for the current track, routes other music actions through Spotify Kodi Connect, and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v1.1.0
+    <news>v2.0.0
+The Like action (music.like) now works for YouTube Music tracks through YTM4K as well as Spotify tracks. The spotify.like command is gone. Skins call music.like.
+
+v1.1.0
 Store Home hub and widget configuration in an atomic JSON file and project settings through stock Kodi 21 skin strings with no custom Kodi core patch.
 Add colour theme switching and persistence across the skin, screensaver, and solar visualiser.
 Configure hubs, icons, actions, submenus, Home widgets, and pins. Open a hub that has submenu entries from a menu that lists the hub first, and return to Home on Back from a hub root.
