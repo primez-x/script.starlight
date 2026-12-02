@@ -86,10 +86,16 @@ class NextTrackService:
             title = track.get('title') or track.get('label') or ''
             art = track.get('art') or {}
             cover = next((art[key] for key in ('thumb', 'poster', 'icon', 'fanart') if art.get(key)), '')
+            cover = cover or track.get('thumb', '')
+            if not cover and title:
+                # JSON-RPC fills art only for library items. The player label also finds folder art.
+                cover = xbmc.getInfoLabel('MusicPlayer.offset(1).Cover')
+            if cover == 'DefaultAlbumCover.png':
+                cover = ''
             active = bool(title) and 0 < remaining <= 15
             values = {
                 'Title': title, 'Artist': join_names(track.get('artist')),
-                'Album': track.get('album', ''), 'Art': cover or track.get('thumb', ''),
+                'Album': track.get('album', ''), 'Art': cover,
                 'Available': 'true' if title else '',
                 'Remaining': str(math.ceil(remaining)) if active else '',
                 'Progress': str(round(remaining / 15 * 100)) if active else '',

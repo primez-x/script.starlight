@@ -152,6 +152,19 @@ class QueueTests(RuntimeCase):
         service.refresh()
         self.assertEqual(self.home.getProperty('Starlight.NextTrack.Title'), '')
 
+    def test_file_without_playlist_art_uses_kodi_folder_art(self):
+        # Playlist.GetItems fills art only for library items; Kodi's player labels also find folder art.
+        del self.queue[1]['art']
+        self.kodi.labels['MusicPlayer.offset(1).Cover'] = '/music/album/folder.jpg'
+        self.service().refresh()
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Art'), '/music/album/folder.jpg')
+
+    def test_kodi_default_cover_is_not_published_as_art(self):
+        del self.queue[1]['art']
+        self.kodi.labels['MusicPlayer.offset(1).Cover'] = 'DefaultAlbumCover.png'
+        self.service().refresh()
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Art'), '')
+
     def test_offset_fallback_and_shutdown_cleanup(self):
         self.kodi.responses['Player.GetProperties'] = {'error': {'code': -1}}
         self.kodi.labels.update({'MusicPlayer.offset(1).Title': 'Offset',
