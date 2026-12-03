@@ -122,19 +122,20 @@ def _lift_luma(rgb, min_luma):
 
 
 def derive_custom_colors(stops):
-    """Derive the full semantic ARGB colour table from four 6-digit hex stops."""
+    """Derive neutral dark-glass primaries with 4-stop accents from four 6-digit hex stops."""
     s1, s2, s3, s4 = (str(value).strip().lstrip('#').upper() for value in stops)
     r1, r2, r3, r4 = (_hex_to_rgb(s) for s in (s1, s2, s3, s4))
     base_hue = _blend(r1, r2, 0.35) if max(r1) < 28 else r1
-    surface_rgb = _scale_peak(base_hue, 26, floor=6)
-    backdrop_rgb = _scale_peak(base_hue, 56, floor=10)
-    void_rgb = _scale_peak(base_hue, 11, floor=3)
+    surface_rgb = _blend((12, 14, 19), _scale_peak(base_hue, 24, floor=8), 0.22)
+    backdrop_rgb = _blend((18, 22, 30), _scale_peak(base_hue, 44, floor=12), 0.35)
+    void_rgb = _blend((5, 7, 11), _scale_peak(base_hue, 12, floor=4), 0.18)
     accent_rgb = _lift_luma(r3, 0.28)
     accent2_rgb = _lift_luma(r2, 0.24)
     glow_rgb = _lift_luma(r4, 0.32)
-    frost_rgb = _blend((244, 247, 251), glow_rgb, 0.05)
-    mist_rgb = _blend((183, 194, 210), glow_rgb, 0.14)
-    backdrop2_rgb = _blend(backdrop_rgb, accent2_rgb, 0.22)
+    wash1_rgb = _blend((24, 28, 38), _scale_peak(base_hue, 88, floor=18), 0.48)
+    frost_rgb = (244, 247, 251)
+    mist_rgb = _blend((176, 185, 198), glow_rgb, 0.06)
+    backdrop2_rgb = _blend(backdrop_rgb, accent2_rgb, 0.18)
     roles = {
         'stop_1': s1,
         'stop_2': s2,
@@ -149,6 +150,7 @@ def derive_custom_colors(stops):
         'void': _rgb_to_hex(void_rgb),
         'backdrop_tint': _rgb_to_hex(backdrop_rgb),
         'backdrop_tint_2': _rgb_to_hex(backdrop2_rgb),
+        'wash_1': _rgb_to_hex(wash1_rgb),
         'wash_2': _rgb_to_hex(accent2_rgb),
         'progress': _rgb_to_hex(accent_rgb),
         'focus_glow': _rgb_to_hex(glow_rgb),
@@ -172,15 +174,14 @@ def derive_custom_colors(stops):
         ('shadow_soft', 'void', '88'),
     ):
         result[name] = alpha + roles[role]
-    focus_btn_hex = _rgb_to_hex(_blend(accent_rgb, (244, 247, 251), 0.38))
-    glass_btn_hex = _rgb_to_hex(_blend(surface_rgb, (244, 247, 251), 0.14))
-    lifted = ''.join(f'{min(255, round(int(roles["backdrop_tint"][n:n + 2], 16) * 2.15)):02X}' for n in (0, 2, 4))
+    focus_btn_hex = _rgb_to_hex(_blend(accent_rgb, (244, 247, 251), 0.45))
+    glass_btn_hex = _rgb_to_hex(_blend(surface_rgb, (244, 247, 251), 0.10))
     result.update(
         focus_btn='FF' + focus_btn_hex,
         glass_btn='D4' + glass_btn_hex,
-        theme_wash='BA' + lifted,
-        theme_wash_2='48' + roles['wash_2'],
-        theme_wash_3='34' + roles['accent'],
+        theme_wash='40' + roles['wash_1'],
+        theme_wash_2='1C' + roles['wash_2'],
+        theme_wash_3='16' + roles['accent'],
     )
     return result, roles
 
