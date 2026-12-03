@@ -20,12 +20,21 @@ def dispatch(argv):
     if command == 'theme.restore' and not arguments:
         from resources.lib import themes
         return themes.restore()
+    if command == 'theme.copy' and not arguments:
+        from resources.lib import themes
+        return themes.copy_from_preset()
+    if command == 'theme.visualiser' and not arguments:
+        from resources.lib import themes
+        return themes.select_visualiser_mode()
     args = {}
     for argument in arguments:
         key, separator, value = argument.partition('=')
         if not separator or not key or key in args:
             raise ValueError('Use unique key=value arguments.')
         args[key] = value
+    if command == 'theme.edit':
+        from resources.lib import themes
+        return themes.edit_manual_slot(args)
     if command.startswith('config.'):
         from resources.lib import config_ui
         return config_ui.run(command, args)
