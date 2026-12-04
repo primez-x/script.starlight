@@ -4,11 +4,11 @@ import sys
 import xbmc
 import xbmcgui
 
-from resources.lib import actions, search
 from resources.lib.kodi import RpcError
 
 
 def dispatch(argv):
+    # Each branch imports only the module the command runs, so a cold RunScript stays small.
     if not argv:
         raise ValueError('A Starlight command is required.')
     command, *arguments = argv
@@ -38,17 +38,19 @@ def dispatch(argv):
     if command.startswith('config.'):
         from resources.lib import config_ui
         return config_ui.run(command, args)
-    if command in actions.COMMANDS:
-        return actions.run(command, args)
-    handler = {'search': search.run, 'search.select': search.select}.get(command)
-    if handler is None:
-        raise ValueError('Unknown Starlight command.')
-    return handler(args)
+    if command.startswith(('music.', 'spotify.')):
+        from resources.lib import actions
+        if command in actions.COMMANDS:
+            return actions.run(command, args)
+    if command in ('search', 'search.select'):
+        from resources.lib import search
+        return (search.run if command == 'search' else search.select)(args)
+    raise ValueError('Unknown Starlight command.')
 
 
-def main():
+def main(argv=None):
     try:
-        dispatch(sys.argv[1:])
+        dispatch(sys.argv[1:] if argv is None else argv)
     except (ValueError, RpcError, KeyError, TypeError, RuntimeError) as error:
         # Keep payloads and provider URLs out of logs and notifications.
         message = str(error) if isinstance(error, ValueError) else 'The requested data is unavailable.'

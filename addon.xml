@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="2.1.2" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="2.2.0" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -18,7 +18,16 @@
     <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Sends Like to Spotify Kodi Connect or YTM4K for the current track, routes other music actions through Spotify Kodi Connect, and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v2.1.2
+    <news>v2.2.0
+Manual theme colours reach the skin as Starlight.Theme.Custom.* Home window properties, with hex_1 to hex_4, instead of Theme.Custom.* skin strings. A Manual colour edit no longer rewrites guisettings.xml.
+The service checks the theme without file or XML reads while nothing changes, projects the Manual colours at startup, and reopens the Theme Picker before the visualiser settings update.
+NotifyAll(script.starlight,command[,json object]) runs theme.refresh, theme.restore, config.repair, config.focus, music.like and search in the running service. RunScript still runs every command, and a cold RunScript loads only the module the command needs.
+Home repair returns at once when nothing changed. A Home settings change waits for Kodi once, not once per skin string, and a hub opens without the settings lock when Home is up to date.
+Search reads the first page of every library source in one request, skips empty libraries, asks Spotify and Plex in parallel, and starts a Recent query without the typing delay. People results need two letters and read at most two pages of cast per library.
+The next-track countdown reads the play queue once per track, changes on the exact second, and rests while no audio plays or audio is paused.
+Library updates, removals, finished scans and playback stop expire the skin's Home board snapshot. A failed theme or next-track refresh is logged once and never stops the service.
+
+v2.1.2
 Theme Picker restore now waits until the target theme list or Manual button becomes visible after a tab switch before focusing that control, preventing focus errors when reopening the Theme Picker from another tab.
 
 v2.1.1

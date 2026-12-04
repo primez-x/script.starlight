@@ -1,6 +1,6 @@
 # Starlight helpers
 
-- `service.py`: Kodi music queue monitor.
+- `service.py`: Kodi service loop: theme state, music queue monitor, warm NotifyAll commands, and Home board expiry on Kodi library changes and playback stop.
 - `default.py`: argument router for skin actions.
 - `resources/lib/`: queue, music actions, search, and shared Kodi boundaries.
 - `tests/`: standard-library tests with small Kodi fakes.

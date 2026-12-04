@@ -1,6 +1,11 @@
 """Theme failures: invalid name, RPC rejection, missing catalog or visualiser,
 stale properties after reload, duplicate writes, wrong picker group or scroll,
 manual slot validation, palette.txt sync, and visualiser colour mode selection.
+Performance contract: Manual colours written as skin strings (guisettings.xml rewrites);
+Manual properties missing before the first refresh; file, XML or property work on a
+steady tick; an external custom-theme.json change never noticed; a failed palette read
+cached; the picker reopened after slow visualiser writes; restore() projecting Manual
+colours for another theme; a forced refresh that skips the reload.
 """
 import importlib
 import io
@@ -18,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
-class ThemeTests(unittest.TestCase):
+class ThemeCase(unittest.TestCase):
     def setUp(self):
         self.kodi = Kodi().install()
         self.tempdir = tempfile.TemporaryDirectory(prefix='starlight-theme-test-')
@@ -83,6 +88,8 @@ class ThemeTests(unittest.TestCase):
 
         self.kodi.responses['Settings.SetSettingValue'] = apply
 
+
+class ThemeTests(ThemeCase):
     def test_router_accepts_only_one_allowlisted_name(self):
         dispatch = importlib.import_module('default').dispatch
         for name in ('../Quasar', 'Quasar.xml', 'Quasar),ReloadSkin(', ''):
@@ -180,6 +187,160 @@ class ThemeTests(unittest.TestCase):
             self.assertEqual(self.home.getProperty('Starlight.Theme.Name'), 'Event Horizon')
             with self.assertRaises(ValueError):
                 self.theme.apply('Orion')
+
+
+class ThemePerformanceTests(ThemeCase):
+    def custom(self):
+        return {key[len('Starlight.Theme.Custom.'):]: value for key, value in self.home.props.items()
+                if key.startswith('Starlight.Theme.Custom.')}
+
+    def count_reads(self):
+        reads = []
+        original = self.theme.xbmcvfs.File
+
+        def counted(name):
+            reads.append(name)
+            return original(name)
+        self.theme.xbmcvfs.File = counted
+        real = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            reads.append(str(path))
+            return real(path, *args, **kwargs)
+        patcher = patch.object(Path, 'read_text', read_text)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return reads
+
+    def count_writes(self):
+        writes = []
+        original = self.home.setProperty
+
+        def counted(name, value):
+            writes.append(name)
+            original(name, value)
+        self.home.setProperty = counted
+        return writes
+
+    def test_manual_colours_are_home_properties_and_never_skin_strings(self):
+        stops = ['0A0A12', '7C3AED', 'EC4899', '22D3EE']
+        self.theme.project_custom_strings(stops)
+        argb, _ = self.theme.derive_custom_colors(stops)
+        expected = dict(argb, hex_1='0A0A12', hex_2='7C3AED', hex_3='EC4899', hex_4='22D3EE')
+        self.assertEqual(self.custom(), expected)
+        self.assertFalse([call for call in self.kodi.builtins if 'Skin.SetString' in call])
+        writes = self.count_writes()
+        self.theme.project_custom_strings(stops)
+        self.assertEqual(writes, [])
+        stops[2] = '12AB34'
+        self.theme.project_custom_strings(stops)
+        self.assertIn('Starlight.Theme.Custom.hex_3', writes)
+        self.assertNotIn('Starlight.Theme.Custom.hex_1', writes)
+
+    def test_service_start_projects_saved_manual_colours_before_the_first_refresh(self):
+        self.theme.save_custom_stops(['0A0A12', '7C3AED', 'EC4899', '22D3EE'])
+        self.theme.ThemeService()
+        self.assertEqual(self.custom()['hex_4'], '22D3EE')
+        self.assertEqual(self.custom()['accent'], self.theme.derive_custom_colors(
+            ['0A0A12', '7C3AED', 'EC4899', '22D3EE'])[0]['accent'])
+        self.kodi.skin = 'skin.other'
+        self.home.props.clear()
+        self.theme.ThemeService()
+        self.assertEqual(self.custom(), {})
+
+    def test_steady_ticks_read_no_files_and_write_no_properties(self):
+        self.kodi.conditions.add('System.HasAddon(visualization.starlight)')
+        self.kodi.labels['Skin.CurrentColourTheme'] = 'Neon'
+        service = self.theme.ThemeService()
+        service.refresh()
+        reads, writes, settings = self.count_reads(), self.count_writes(), len(self.writes)
+        for _ in range(20):
+            service.refresh()
+        self.assertEqual((reads, writes, len(self.writes)), ([], [], settings))
+        self.kodi.labels['Skin.String(Visualiser.ColorMode)'] = 'mono'
+        service.refresh()
+        palette_file = self.profile / 'addon_data/visualization.starlight/palette.txt'
+        self.assertTrue(palette_file.read_text(encoding='utf-8').endswith(' 1\n'))
+        self.assertEqual(self.saved_settings[('visualization.starlight', 'color_mode')], '1')
+
+    def test_refresh_property_and_forced_refresh_reload_the_catalog_and_palette(self):
+        service = self.theme.ThemeService()
+        service.refresh()
+        reads = self.count_reads()
+        self.home.setProperty('Starlight.Theme.Refresh', 'true')
+        service.refresh()
+        self.assertTrue(any(name.endswith('themes.json') for name in reads))
+        self.assertEqual(self.home.getProperty('Starlight.Theme.Refresh'), '')
+        reads.clear()
+        service.refresh(force=True)
+        self.assertTrue(any(name.endswith('themes.json') for name in reads))
+        self.assertTrue(any(name.endswith('defaults.xml') for name in reads))
+
+    def test_external_custom_file_change_is_seen_on_the_fallback_check(self):
+        self.kodi.labels['Skin.CurrentColourTheme'] = 'Custom'
+        service = self.theme.ThemeService()
+        service.refresh()
+        self.theme.save_custom_stops(['0A0A12', '7C3AED', '12AB34', '22D3EE'])
+        service.refresh()
+        # The fallback check has not come due yet.
+        self.assertNotEqual(self.home.getProperty('Starlight.Theme.Stop3'), '12AB34')
+        service.checked -= service.FALLBACK
+        service.refresh()
+        self.assertEqual(self.home.getProperty('Starlight.Theme.Stop3'), '12AB34')
+        self.assertEqual(self.custom()['hex_3'], '12AB34')
+
+    def test_lost_manual_properties_are_projected_again(self):
+        service = self.theme.ThemeService()
+        service.refresh()
+        self.home.props.clear()
+        service.checked -= service.FALLBACK
+        service.refresh()
+        self.assertEqual(self.custom()['hex_1'], '080C14')
+        self.assertEqual(self.home.getProperty('Starlight.Theme.Name'), 'Event Horizon')
+
+    def test_failed_palette_read_is_not_cached(self):
+        theme = next(row for row in self.theme.catalog() if row['name'] == 'Neon')
+        with patch.object(self.theme.xbmcvfs, 'File', side_effect=OSError):
+            fallback = self.theme.palette_info(theme)
+        self.assertEqual(fallback[1], 'F5C27A')
+        self.assertEqual(self.theme.palette_info(theme)[1], 'EC4899')
+        reads = self.count_reads()
+        self.assertEqual(self.theme.palette_info(theme)[1], 'EC4899')
+        self.assertEqual(reads, [])
+
+    def test_picker_reopens_before_visualiser_settings_are_written(self):
+        self.kodi.conditions.update({'Window.IsActive(11108)', 'System.HasAddon(visualization.starlight)'})
+        self.home.setProperty('Starlight.Theme.Picker.Group', 'single')
+        self.kodi.labels['Container(619).Position'] = '0'
+        service = self.theme.ThemeService()
+        service.refresh()
+        self.theme.apply('Quasar')
+        order = []
+        builtins = patch.object(self.theme.xbmc, 'executebuiltin', order.append)
+        builtins.start()
+        self.addCleanup(builtins.stop)
+        before = len(self.writes)
+        original = self.saved_settings.__setitem__
+
+        class Settings(dict):
+            def __setitem__(inner, key, value):
+                order.append('setting')
+                original(key, value)
+        self.saved_settings = Settings(self.saved_settings)
+        self.home.setProperty('Starlight.Theme.Refresh', 'true')
+        service.refresh()
+        self.assertGreater(len(self.writes), before)
+        self.assertEqual(order[0], 'ActivateWindow(11108)')
+        self.assertIn('setting', order)
+
+    def test_restore_projects_manual_colours_only_for_the_manual_theme(self):
+        self.theme.restore()
+        self.assertEqual(self.custom(), {})
+        self.kodi.labels['Skin.CurrentColourTheme'] = 'Custom'
+        self.home.setProperty('Starlight.Theme.Picker.Group', 'manual')
+        self.theme.restore()
+        self.assertEqual(self.custom()['hex_1'], '080C14')
+        self.assertIn('SetFocus(630)', self.kodi.builtins)
 
 
 if __name__ == '__main__':

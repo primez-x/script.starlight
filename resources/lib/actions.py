@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import xbmc
 import xbmcgui
 
-from .kodi import home, join_names, positive_id, rpc, words
+from .kodi import RpcError, home, join_names, positive_id, rpc, rpc_batch, words
 
 SPOTIFY = 'plugin://plugin.audio.spotifykodiconnect/'
 ARTIST_ROUTES = ('browse_artist_everything', 'browse_artist_just_albums_and_singles')
@@ -72,8 +72,9 @@ def resolve_spotify(kind):
         name = names[choice]
     key = kind + 'id'
     matches = {}
+    wanted = words(name)
     for row in spotify_search(kind, name):
-        if words(row.get('title') or row.get('label')) != words(name):
+        if words(row.get('title') or row.get('label')) != wanted:
             continue
         parsed = urlsplit(row.get('file', ''))
         if parsed.scheme != 'plugin' or parsed.netloc != 'plugin.audio.spotifykodiconnect':
@@ -107,8 +108,11 @@ def local_music(kind):
             raise ValueError('The current song has no library artist.')
         choice = 0
         if len(artists) > 1:
-            labels = [rpc('AudioLibrary.GetArtistDetails', artistid=value)['artistdetails']['label']
-                      for value in artists]
+            details = rpc_batch([('AudioLibrary.GetArtistDetails', {'artistid': value}) for value in artists])
+            for result in details:
+                if isinstance(result, RpcError):
+                    raise result
+            labels = [result['artistdetails']['label'] for result in details]
             choice = xbmcgui.Dialog().select('Choose artist', labels)
             if choice < 0:
                 return

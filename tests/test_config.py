@@ -39,6 +39,11 @@ Reload: an eager ReloadSkin inside commit or repair; more than one refresh per c
 any refresh outside Home; a refresh before dialogs and locks end.
 Damage: a prompt from automatic repair or editor entry; a repeated prompt after a declined
 reset; reset without the exact raw value; Rejected lost.
+Performance: a GUI round trip for every skin write; a readback before the closing barrier;
+an unchanged repair that reads home.json, takes the lock or scans skin strings; a skipped
+repair after home.json, the manifest, Applied, Status or a required add-on changed; a
+cached damaged result after a fix; a locked read for a healthy hub; an icon listing for
+an edit without icons; repeated manifest parses; repeated window checks in one lookup.
 """
 import importlib
 import json
@@ -190,6 +195,8 @@ class World:
         self.hub_slots, self.widget_slots, self.adapters = 10, 18, default_adapters()
         self.write_manifest()
         self.strings, self.calls, self.count = {}, [], 0
+        # Posted (wait=False) skin writes stay queued until a waited write, like Kodi's FIFO messenger.
+        self.posted, self.waits = [], []
         self.fail_at, self.drop, self.mangle = None, set(), set()
         self.dialog, self.directories, self.listitem = Script(), {}, None
         xbmc, gui = sys.modules['xbmc'], sys.modules['xbmcgui']
@@ -269,23 +276,35 @@ class World:
     def builtin(self, command, wait=False):
         self.count += 1
         if self.fail_at == self.count:
+            # Kodi still runs the writes the dead process already posted.
+            self.flush_posted()
             raise RuntimeError('simulated process failure')
         self.calls.append(command)
+        self.waits.append(wait)
         function, params = split_exec(command)
         if function == 'skin.setstrings':
             raise AssertionError('Custom Skin.SetStrings batch builtin is removed: ' + command)
+        if function in ('skin.setstring', 'skin.reset'):
+            if wait not in (True, False):
+                raise AssertionError('Skin writes pass an explicit wait flag')
+            self.posted.append((function, params))
+            if wait:
+                self.flush_posted()
+
+    def flush_posted(self):
+        posted, self.posted = self.posted, []
+        for function, params in posted:
+            self.apply(function, params)
+
+    def apply(self, function, params):
         if function == 'skin.setstring':
-            if wait is not True:
-                raise AssertionError('Skin writes must wait')
             if len(params) != 2:
                 raise AssertionError('Skin.SetString takes name and value')
             key = params[0].lower()
             if key in self.drop:
                 return
             self.strings[key] = params[1] + ('x' if key in self.mangle else '')
-        elif function == 'skin.reset':
-            if wait is not True:
-                raise AssertionError('Skin writes must wait')
+        else:
             if len(params) != 1:
                 raise AssertionError('Skin.Reset takes one name')
             key = params[0].lower()
@@ -1803,6 +1822,136 @@ class DispatchTests(ConfigCase):
         with self.assertRaises(ValueError):
             default.dispatch(['nonsense'])
 
+
+
+class PerformanceTests(ConfigCase):
+    def spy(self, name):
+        calls = []
+        original = getattr(self.config, name)
+
+        def counted(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+        setattr(self.config, name, counted)
+        self.addCleanup(setattr, self.config, name, original)
+        return calls
+
+    def test_only_the_last_skin_write_waits(self):
+        self.repair_home()
+        self.w.waits.clear()
+        self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(self.w.waits, [False, False, True])
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+        self.w.waits.clear()
+        self.config.skin_set_many({'Hub.1.Label': 'One', 'Hub.2.Label': 'Two'})
+        self.assertEqual(self.w.waits, [False, True])
+        self.assertEqual((self.w.skin('Hub.1.Label'), self.w.skin('Hub.2.Label')), ('One', 'Two'))
+
+    def test_unchanged_repair_reads_no_file_takes_no_lock_and_scans_no_strings(self):
+        self.repair_home()
+
+        def fail(*args):
+            raise AssertionError('unchanged repair did full work')
+        self.config.read_raw = self.config.locked = self.config.publish = fail
+        labels = []
+        original = sys.modules['xbmc'].getInfoLabel
+        sys.modules['xbmc'].getInfoLabel = lambda name: labels.append(name) or original(name)
+        self.addCleanup(setattr, sys.modules['xbmc'], 'getInfoLabel', original)
+        self.assertEqual(self.config.repair(), 'ok')
+        self.assertEqual(sorted(labels), ['Skin.String(Starlight.Config.Applied)', 'Skin.String(Starlight.Config.Status)'])
+
+    def test_every_signature_input_forces_a_full_repair(self):
+        self.repair_home()
+        enabled = 'System.AddonIsEnabled(%s)' % PKC
+        changes = (
+            lambda: self.w.put('Starlight.Config.Applied', ''),
+            lambda: self.w.put('Starlight.Config.Status', 'damaged'),
+            lambda: self.w.write_raw(self.w.raw().replace('"Movies"', '"Films"')),
+            lambda: self.w.set_adapters(default_adapters()[:-1]),
+            lambda: self.w.kodi.conditions.discard(enabled),
+            lambda: self.w.kodi.conditions.add(enabled),
+        )
+        reads = self.spy('read_raw')
+        for change in changes:
+            reads.clear()
+            change()
+            self.assertEqual(self.config.repair(), 'ok')
+            self.assertEqual(len(reads), 1)
+            reads.clear()
+            self.assertEqual(self.config.repair(), 'ok')
+            self.assertEqual(reads, [])
+        self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
+        self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
+
+    def test_a_damaged_result_is_remembered_until_the_file_changes(self):
+        self.w.write_raw('broken')
+        self.assertEqual(self.config.repair(), 'damaged')
+        reads = self.spy('read_raw')
+        self.assertEqual(self.config.repair(), 'damaged')
+        self.assertEqual(reads, [])
+        self.w.write_raw(self.config.dumps(dict(self.config.default_config(), rev=3)))
+        self.assertEqual(self.config.repair(), 'ok')
+        self.assertEqual(self.w.skin('Starlight.Config.Applied'), '3')
+
+    def test_a_healthy_hub_resolves_without_the_lock(self):
+        self.repair_home()
+        blocker = sqlite3.connect(str(self.w.tmp / 'temp' / 'starlight-config.db'), isolation_level=None)
+        blocker.execute('BEGIN IMMEDIATE')
+        try:
+            self.assertEqual(self.config.active_hub('movies')['id'], 'movies')
+            self.w.put('Starlight.Config.Applied', '')
+            with self.assertRaises(self.config.ConfigError):
+                self.config.active_hub('movies')
+        finally:
+            blocker.execute('ROLLBACK')
+            blocker.close()
+        self.assertEqual(self.config.active_hub('movies')['id'], 'movies')
+
+    def test_skin_icons_are_listed_only_for_an_edit_that_adds_an_icon(self):
+        self.repair_home()
+        vfs = sys.modules['xbmcvfs']
+        listed = []
+        original = vfs.listdir
+        vfs.listdir = lambda path: listed.append(path) or original(path)
+        self.config.commit(lambda doc: doc['hubs'][0].update(label='Films'))
+        self.assertEqual(listed, [])
+        self.config.commit(lambda doc: doc['hubs'][0].update(icon='home'))
+        self.assertEqual(len(listed), 1)
+        with self.assertRaises(self.config.ConfigError):
+            self.config.commit(lambda doc: doc['hubs'][0].update(icon='nothere'))
+
+    def test_the_manifest_is_parsed_once_until_the_file_changes(self):
+        reads = []
+        real = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.name == 'configuration.json':
+                reads.append(path)
+            return real(path, *args, **kwargs)
+        Path.read_text = read_text
+        self.addCleanup(setattr, Path, 'read_text', real)
+        self.config.capacity()
+        self.config.registry()
+        self.config.skin_config()
+        self.assertEqual(len(reads), 1)
+        self.w.slots(4, 6)
+        self.assertEqual(self.config.capacity(), (4, 6))
+        self.assertEqual(len(reads), 2)
+        self.w.capacity('broken')
+        for _ in range(2):
+            with self.assertRaises(self.config.ConfigError):
+                self.config.capacity()
+        self.assertEqual(len(reads), 4)
+
+    def test_hub_lookup_checks_each_window_once(self):
+        doc = self.repaired()
+        checks = []
+        original = sys.modules['xbmc'].getCondVisibility
+        sys.modules['xbmc'].getCondVisibility = lambda name: checks.append(name) or original(name)
+        self.addCleanup(setattr, sys.modules['xbmc'], 'getCondVisibility', original)
+        self.config.hub_for(self.config.shown(doc['hubs'], 10), 'videodb://movies/titles/')
+        self.assertEqual(len(checks), len(set(checks)))
+        self.assertEqual(checks.count('Window.IsActive(videos)'), 1)
 
 
 class ReviewCorrectionsTests(ConfigCase):

@@ -15,12 +15,26 @@ old cleanup clears newer Busy; page closes before helper start; debounce abort;
 partial provider failure; missing or invalid request/flags cause side effects;
 terminal helper errors; response row limits hide actual counts;
 relay content probes; provider resolution bypass; invalid input clears a queue.
+Performance: queue reads at 1 Hz during a countdown; a stale cached queue item after a
+playlist edit or expiry; busy polls while idle or paused; countdown ticks off the second;
+redundant property writes; a lost property never written again; a first clear skipped.
+Single-word filters across every word; accented or punctuated words in the library
+filter; RPCs for empty libraries; first pages sent one by one; a malformed batch reply
+failing every source; unbounded cast pages; one-letter cast scans; provider order
+changed by thread timing; a debounce on Recent clicks; Window handles in selection;
+serial artist detail reads. Service: commands from other senders, unknown commands or
+bad data; work on the notification thread; Player and Playlist wake-ups lost.
+Dispatch: cold commands importing unrelated modules.
 """
 import importlib
 import json
 from pathlib import Path
 import sys
+import threading
+import time
+import types
 import unittest
+from unittest.mock import patch
 
 from fakes import Kodi
 
@@ -42,7 +56,7 @@ class RuntimeCase(unittest.TestCase):
         return self.kodi.window(10000)
 
 
-class QueueTests(RuntimeCase):
+class QueueCase(RuntimeCase):
     def setUp(self):
         super().setUp()
         self.queue = [
@@ -67,6 +81,8 @@ class QueueTests(RuntimeCase):
     def service(self):
         return self.module('nexttrack').NextTrackService()
 
+
+class QueueTests(QueueCase):
     def test_last_fifteen_seconds_publish_metadata_and_real_countdown(self):
         service = self.service()
         self.assertEqual(service.refresh(), 1)
@@ -176,6 +192,236 @@ class QueueTests(RuntimeCase):
         self.assertFalse(self.home.props)
 
 
+class QueuePerformanceTests(QueueCase):
+    def gets(self):
+        return [call for call in self.kodi.calls if call['method'] == 'Playlist.GetItems']
+
+    def count_writes(self):
+        writes = []
+        original = self.home.setProperty
+
+        def counted(name, value):
+            writes.append(name)
+            original(name, value)
+        self.home.setProperty = counted
+        return writes
+
+    def test_countdown_reuses_the_cached_next_item_until_the_queue_changes(self):
+        service = self.service()
+        service.refresh()
+        for seconds in (47, 48, 49):
+            self.state['time']['seconds'] = seconds
+            service.refresh()
+        self.assertEqual(len(self.gets()), 1)
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Remaining'), '11')
+        self.queue[1]['title'] = 'Edited'
+        service.invalidate()
+        service.refresh()
+        self.assertEqual(len(self.gets()), 2)
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Title'), 'Edited')
+
+    def test_cached_next_item_expires_without_a_notification(self):
+        nexttrack = self.module('nexttrack')
+        service = self.service()
+        service.refresh()
+        self.queue[1]['title'] = 'Swapped'
+        with patch.object(nexttrack.time, 'monotonic', return_value=time.monotonic() + nexttrack.QUEUE_TTL + 1):
+            service.refresh()
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Title'), 'Swapped')
+
+    def test_monitor_invalidates_and_wakes_on_player_and_playlist_notifications(self):
+        nexttrack = self.module('nexttrack')
+        service = self.service()
+        monitor = nexttrack.QueueMonitor()
+        monitor.service = service
+        monitor.dirty = False
+        monitor.onNotification('xbmc', 'Playlist.OnAdd', '{}')
+        self.assertTrue(monitor.dirty)
+        self.assertEqual(service.generation, 1)
+        monitor.dirty = False
+        monitor.onNotification('xbmc', 'GUI.OnScreensaverActivated', '{}')
+        self.assertFalse(monitor.dirty)
+
+    def test_idle_and_paused_playback_back_off(self):
+        nexttrack = self.module('nexttrack')
+        service = self.service()
+        self.state['speed'] = 0
+        self.assertEqual(service.refresh(), nexttrack.IDLE)
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Remaining'), '14')
+        self.kodi.responses['Player.GetActivePlayers'] = {'result': [{'playerid': 1, 'type': 'video'}]}
+        self.assertEqual(service.refresh(), nexttrack.IDLE)
+        self.assertFalse(any(key.startswith('Starlight.NextTrack.') for key in self.home.props))
+
+    def test_countdown_wakes_on_the_next_whole_second(self):
+        self.state['time'] = {'minutes': 3, 'seconds': 46, 'milliseconds': 700}
+        delay = self.service().refresh()
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Remaining'), '14')
+        self.assertAlmostEqual(delay, .3, places=6)
+
+    def test_unchanged_values_are_not_written_again_and_lost_values_return(self):
+        service = self.service()
+        service.refresh()
+        writes = self.count_writes()
+        service.refresh()
+        self.assertEqual(writes, [])
+        self.state['time']['seconds'] = 47
+        service.refresh()
+        self.assertEqual(sorted(writes), ['Starlight.NextTrack.Progress', 'Starlight.NextTrack.Remaining'])
+        self.home.props.clear()
+        service.refresh()
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Title'), 'Next')
+        self.assertEqual(self.home.getProperty('Starlight.NextTrack.Active'), 'true')
+
+    def test_first_clear_removes_stale_properties_and_a_second_clear_is_free(self):
+        self.home.setProperty('Starlight.NextTrack.Title', 'Stale from a crash')
+        service = self.service()
+        service.clear()
+        self.assertFalse(self.home.props)
+        reads = []
+        self.home.getProperty = lambda name: reads.append(name) or ''
+        service.clear()
+        self.assertEqual(reads, [])
+
+
+class ServiceTests(RuntimeCase):
+    def setUp(self):
+        super().setUp()
+        for name in ('service',):
+            sys.modules.pop(name, None)
+        addon, vfs = types.ModuleType('xbmcaddon'), types.ModuleType('xbmcvfs')
+        addon.Addon = lambda name: types.SimpleNamespace(getSetting=lambda key: '', setSetting=lambda key, value: None)
+        vfs.translatePath = lambda path: '/nonexistent/' + path
+        vfs.File = lambda name: (_ for _ in ()).throw(OSError(name))
+        modules = patch.dict(sys.modules, xbmcaddon=addon, xbmcvfs=vfs)
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.service = importlib.import_module('service')
+        self.ran = []
+        self.done = threading.Event()
+
+        def main(argv):
+            self.ran.append((argv, threading.current_thread() is threading.main_thread()))
+            self.done.set()
+        default = importlib.import_module('default')
+        patcher = patch.object(default, 'main', main)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.monitor = self.service.ServiceMonitor()
+        self.monitor.service = self.module('nexttrack').NextTrackService()
+        self.addCleanup(self.monitor.close)
+
+    def notify(self, sender, method, data='null'):
+        self.done.clear()
+        self.monitor.onNotification(sender, method, data)
+
+    def test_allowed_commands_run_off_the_notification_thread(self):
+        for command in ('theme.restore', 'config.repair', 'config.focus', 'music.like'):
+            self.notify('script.starlight', 'Other.' + command)
+            self.assertTrue(self.done.wait(2))
+        self.notify('script.starlight', 'Other.search', json.dumps({'request': '100.1', 'plex': 'true'}))
+        self.assertTrue(self.done.wait(2))
+        self.assertEqual([argv for argv, main in self.ran], [
+            ['theme.restore'], ['config.repair'], ['config.focus'], ['music.like'],
+            ['search', 'request=100.1', 'plex=true']])
+        self.assertFalse(any(main for argv, main in self.ran))
+
+    def test_other_senders_unknown_commands_and_bad_data_run_nothing(self):
+        self.notify('skin.starlight', 'Other.music.like')
+        self.notify('script.starlight', 'Other.config.hubs')
+        self.notify('script.starlight', 'Other.theme')
+        self.notify('script.starlight', 'Other.search', '[1]')
+        self.notify('script.starlight', 'Other.search', '{"request": 1}')
+        self.notify('script.starlight', 'Other.search', 'not json')
+        self.monitor.serial.submit(lambda: None).result(2)
+        self.assertEqual(self.ran, [])
+
+    def test_theme_refresh_forces_the_next_theme_tick(self):
+        self.assertFalse(self.monitor.take_theme())
+        self.notify('script.starlight', 'Other.theme.refresh')
+        self.assertTrue(self.monitor.take_theme())
+        self.assertFalse(self.monitor.take_theme())
+        self.assertEqual(self.ran, [])
+
+    def test_player_notifications_still_wake_the_queue(self):
+        self.monitor.take_queue()
+        self.notify('xbmc', 'Player.OnPlay', '{}')
+        self.assertTrue(self.monitor.take_queue())
+        self.assertFalse(self.monitor.take_queue())
+
+    def test_library_changes_and_playback_stop_expire_the_home_board(self):
+        for method in ('VideoLibrary.OnUpdate', 'VideoLibrary.OnRemove', 'VideoLibrary.OnScanFinished',
+                       'AudioLibrary.OnUpdate', 'AudioLibrary.OnRemove', 'AudioLibrary.OnScanFinished',
+                       'Player.OnStop'):
+            self.home.setProperty('Starlight.Board.Token', 'warm')
+            self.notify('xbmc', method, '{}')
+            with self.subTest(method=method):
+                self.assertEqual(self.home.getProperty('Starlight.Board.Token'), '')
+        # Other events keep the 15-second board snapshot warm.
+        for method in ('Player.OnPlay', 'Player.OnPause', 'GUI.OnScreensaverActivated', 'VideoLibrary.OnCleanStarted'):
+            self.home.setProperty('Starlight.Board.Token', 'warm')
+            self.notify('xbmc', method, '{}')
+            with self.subTest(method=method):
+                self.assertEqual(self.home.getProperty('Starlight.Board.Token'), 'warm')
+
+    def test_a_failing_refresh_never_stops_the_service_loop(self):
+        logged = []
+        sys.modules['xbmc'].log = lambda message, level=0: logged.append((message, level))
+        ticks = []
+
+        class Monitor(self.service.ServiceMonitor):
+            def abortRequested(self):
+                return False
+
+            def waitForAbort(self, timeout):
+                ticks.append(timeout)
+                return len(ticks) >= 6
+
+        def broken(*args, **kwargs):
+            raise KeyError('theme')
+
+        def stuck():
+            raise RuntimeError('queue')
+
+        with patch.object(self.service, 'ServiceMonitor', Monitor), \
+                patch.object(self.service.ThemeService, 'refresh', broken), \
+                patch.object(self.module('nexttrack').NextTrackService, 'refresh', lambda service: stuck()):
+            self.service.run()
+        self.assertEqual(len(ticks), 6)
+        # A failed queue refresh waits before the next try instead of a busy loop.
+        self.assertTrue(all(timeout >= .25 for timeout in ticks))
+        errors = [message for message, level in logged if level == sys.modules['xbmc'].LOGERROR]
+        # The same error is logged once, not on every tick.
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any('KeyError' in message for message in errors))
+        self.assertTrue(any('RuntimeError' in message for message in errors))
+
+
+class LazyDispatchTests(RuntimeCase):
+    def loaded(self):
+        return {name for name in ('actions', 'search', 'themes', 'config_ui', 'config')
+                if 'resources.lib.' + name in sys.modules}
+
+    def test_cold_commands_import_only_their_module(self):
+        # Drop the packages too: a stale submodule attribute would bypass sys.modules.
+        for name in ('resources', 'resources.lib'):
+            sys.modules.pop(name, None)
+        default = importlib.import_module('default')
+        self.assertEqual(self.loaded(), set())
+        self.kodi.conditions.add('Player.HasAudio')
+        with self.assertRaises(ValueError):
+            default.dispatch(['music.like'])
+        self.assertEqual(self.loaded(), {'actions'})
+        with self.assertRaises(ValueError):
+            default.dispatch(['music.unknown'])
+        with self.assertRaises(ValueError):
+            default.dispatch(['spotify'])
+
+    def test_main_reports_errors_for_an_explicit_argv(self):
+        default = importlib.import_module('default')
+        default.main(['unknown'])
+        self.assertEqual(self.kodi.notices[0][1], 'Unknown Starlight command.')
+
+
 class ActionTests(RuntimeCase):
     def setUp(self):
         super().setUp()
@@ -235,6 +481,17 @@ class ActionTests(RuntimeCase):
         with self.assertRaises(ValueError):
             self.module('actions').run('spotify.follow', {})
         self.assertFalse(self.kodi.builtins)
+
+    def test_local_multi_artist_choice_reads_artist_names_in_one_batch(self):
+        self.home.clearProperty('Spotify.CurrentTrackId')
+        self.kodi.labels['MusicPlayer.DBID'] = '7'
+        self.kodi.selection = 1
+        self.kodi.responses['AudioLibrary.GetSongDetails'] = {'result': {'songdetails': {'artistid': [8, 9], 'albumid': 9}}}
+        self.kodi.responses['AudioLibrary.GetArtistDetails'] = lambda p: {'result': {'artistdetails': {
+            'label': 'Artist %d' % p['artistid']}}}
+        self.module('actions').run('music.artist', {})
+        self.assertEqual(self.kodi.batches, [['AudioLibrary.GetArtistDetails'] * 2])
+        self.assertEqual(self.kodi.builtins, ['ActivateWindow(Music,"musicdb://artists/9/",return)'])
 
     def test_local_artist_album_use_database_ids(self):
         self.home.clearProperty('Spotify.CurrentTrackId')
@@ -327,6 +584,136 @@ class SearchTests(RuntimeCase):
             self.module('search').activate(self.record('Bad', kind='song', ident='-1'))
         self.assertFalse(self.kodi.builtins)
         self.assertFalse(self.kodi.calls)
+
+
+class SearchPerformanceTests(RuntimeCase):
+    def filters(self, method):
+        return [call['params'].get('filter') for call in self.kodi.calls
+                if call['method'] == method and call['params'].get('properties') != ['cast']]
+
+    def test_later_words_never_narrow_the_library_filter(self):
+        # Kodi compares raw text, so "miserables" in the filter would miss "Misérables".
+        search = self.module('search')
+        les = {'field': 'title', 'operator': 'contains', 'value': 'les'}
+        self.kodi.responses['VideoLibrary.GetMovies'] = lambda p: {'result': {'movies': [
+            {'movieid': 1, 'title': 'Les Misérables'}] if p.get('filter') == les else []}}
+        rows = search.rank('les miserables', search.collect('les miserables', False, False)[0])
+        self.assertEqual([row['title'] for row in rows['movies']], ['Les Misérables'])
+        self.assertEqual(self.filters('VideoLibrary.GetMovies'), [les])
+        self.assertEqual(self.filters('AudioLibrary.GetAlbums'), [dict(les, field='album')])
+
+    def test_empty_libraries_get_no_rpc(self):
+        for method in ('VideoLibrary.GetMovies', 'VideoLibrary.GetMovieSets', 'VideoLibrary.GetGenres'):
+            self.kodi.responses[method] = {'result': {}}
+        self.kodi.conditions -= {'Library.HasContent(music)', 'Library.HasContent(tvshows)'}
+        records, errors = self.module('search').collect('dune', False, False)
+        methods = {call['method'] for call in self.kodi.calls}
+        self.assertEqual(methods, {'VideoLibrary.GetMovies', 'VideoLibrary.GetMovieSets', 'VideoLibrary.GetGenres'})
+        self.assertFalse(errors)
+        self.assertEqual([call['params']['type'] for call in self.kodi.calls
+                          if call['method'] == 'VideoLibrary.GetGenres'], ['movie'])
+
+    def test_first_pages_travel_in_one_batch_and_later_pages_follow(self):
+        self.kodi.responses['VideoLibrary.GetMovies'] = lambda p: {'result': {'movies': [
+            {'movieid': p['limits']['start'] + 1, 'title': 'Dune'}] if 'filter' in p and 'cast' not in p['properties'] else [],
+            'limits': {'total': 2, 'start': p['limits']['start'], 'end': p['limits']['start'] + 1}}}
+        records, errors = self.module('search').collect('dune', False, False)
+        self.assertEqual(len(self.kodi.batches), 1)
+        self.assertEqual(len(self.kodi.batches[0]), 10)
+        self.assertEqual([r['id'] for r in records if r['type'] == 'movie'], ['1', '2'])
+
+    def test_a_malformed_batch_reply_falls_back_to_single_calls(self):
+        kodi = self.module('kodi')
+        real = kodi.xbmc.executeJSONRPC
+
+        def broken(payload):
+            return '{"jsonrpc": "2.0"}' if payload.startswith('[') else real(payload)
+        self.kodi.responses['VideoLibrary.GetMovies'] = {'result': {'movies': [{'movieid': 5, 'title': 'Dune'}]}}
+        self.kodi.responses['AudioLibrary.GetSongs'] = {'error': {'code': -1}}
+        with patch.object(kodi.xbmc, 'executeJSONRPC', broken):
+            records, errors = self.module('search').collect('dune', False, False)
+        self.assertIn('Dune', [record['title'] for record in records])
+        self.assertIn('music', errors)
+        self.assertNotIn('movies', errors)
+
+    def test_cast_scans_need_two_letters_and_stop_after_the_page_cap(self):
+        search = self.module('search')
+        search.collect('d', False, False)
+        self.assertFalse([call for call in self.kodi.calls if call['params'].get('properties') == ['cast']])
+        self.kodi.calls.clear()
+        self.kodi.responses['VideoLibrary.GetMovies'] = lambda p: {'result': {
+            'movies': [{'movieid': 1, 'cast': [{'name': 'Dune Actor %d' % p['limits']['start']}]}],
+            'limits': {'total': 10000, 'start': p['limits']['start'], 'end': p['limits']['start'] + 200}}}
+        records, errors = search.collect('du', False, False)
+        casts = [call for call in self.kodi.calls if call['method'] == 'VideoLibrary.GetMovies'
+                 and call['params'].get('properties') == ['cast']]
+        self.assertEqual(len(casts), search.ACTOR_PAGES)
+        self.assertEqual(len([r for r in records if r['type'] == 'person']), search.ACTOR_PAGES)
+
+    def test_parallel_providers_keep_source_order(self):
+        self.kodi.conditions.update({'System.HasAddon(plugin.audio.spotifykodiconnect)',
+                                     'System.HasAddon(plugin.video.plexkodiconnect)'})
+        routes = {'search_tracks': ('song', 'play_in_queue&track=%s&ms=1000&position=0&list=x'),
+                  'search_albums': ('album', 'browse_album&albumid=%s'),
+                  'search_artists': ('artist', 'browse_artist_everything&artistid=%s')}
+
+        def response(params):
+            directory = params['directory']
+            if 'plexkodiconnect' in directory:
+                return {'result': {'files': [{'title': 'Plex', 'type': 'movie',
+                        'file': 'plugin://plugin.video.plexkodiconnect/starlight/item?rating_key=5'}]}}
+            action = next(name for name in routes if name in directory)
+            if action == 'search_tracks':
+                time.sleep(.05)
+            kind, route = routes[action]
+            ident = {'song': 'A', 'album': 'B', 'artist': 'C'}[kind] * 22
+            return {'result': {'files': [{'title': kind, 'file': 'plugin://plugin.audio.spotifykodiconnect/?action=' + route % ident}]}}
+        self.kodi.responses['Files.GetDirectory'] = response
+        records, errors = self.module('search').collect_providers('x', True, True, lambda: True)
+        self.assertFalse(errors)
+        self.assertEqual([record['type'] for record in records], ['song', 'album', 'artist', 'movie'])
+
+    def test_recent_query_skips_the_debounce_and_typed_query_waits(self):
+        search = self.module('search')
+        waits = []
+        search.xbmc.Monitor = lambda: types.SimpleNamespace(waitForAbort=lambda delay: waits.append(delay) or False)
+        self.home.setProperty('Starlight.Search.Recent', json.dumps(['dune']))
+        self.home.setProperty('Starlight.Search.Request', '100.1')
+        self.home.setProperty('Starlight.Search.Query', 'dune')
+        search.run({'request': '100.1', 'spotify': 'false'})
+        self.assertEqual(waits, [])
+        self.home.setProperty('Starlight.Search.Query', 'dun')
+        search.run({'request': '100.1', 'spotify': 'false'})
+        self.assertEqual(waits, [.15])
+        self.home.setProperty('Starlight.Search.Recent', 'not json')
+        search.run({'request': '100.1', 'spotify': 'false'})
+        self.assertEqual(waits, [.15, .15])
+
+    def test_selection_opens_no_window_handle_for_the_target_window(self):
+        self.kodi.responses['Player.Open'] = {'result': 'OK'}
+        record = {'title': 'Dune song', 'type': 'song', 'source': 'library', 'id': '27'}
+        self.kodi.labels['Container(614).ListItem.Property(Starlight.Search.Record)'] = json.dumps(record)
+        self.home.setProperty('Starlight.Search.Query', 'dune')
+        self.module('search').select({'window': '11100', 'control': '614'})
+        self.assertEqual(set(self.kodi.windows), {10000})
+
+    def test_ranking_matches_the_unfiltered_canonical_order(self):
+        search = self.module('search')
+        records = [{'title': 'Dune', 'type': 'person', 'source': 'library', 'id': 'Dune', 'art': {'thumb': 'b'}},
+                   {'title': 'Dune', 'type': 'person', 'source': 'library', 'id': 'Dune', 'art': {'thumb': 'a'}},
+                   {'title': 'Other', 'type': 'movie', 'source': 'library', 'id': '9'}]
+        for values in (records, list(reversed(records))):
+            rows = search.rank('dune', values)
+            self.assertEqual([row['art']['thumb'] for row in rows['people']], ['a'])
+            self.assertEqual(len(rows['top']), 1)
+
+    def test_ascii_fast_path_matches_unicode_normalisation(self):
+        kodi = self.module('kodi')
+        import unicodedata
+        for text in ('Star Wars: Episode IV', 'snake_case and-dash 42', 'ÉTOILE ﬁ Ångström', '', None, 7):
+            slow = unicodedata.normalize('NFKD', str(text or '')).casefold()
+            slow = ''.join(char for char in slow if not unicodedata.combining(char))
+            self.assertEqual(kodi.words(text), kodi.WORD.findall(slow))
 
 
 class ProviderContractTests(RuntimeCase):

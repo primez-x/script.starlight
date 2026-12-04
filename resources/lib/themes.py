@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import xbmc
@@ -14,6 +15,7 @@ from .kodi import RpcError, home, publish, rpc
 
 PREFIX = 'Starlight.Theme.'
 PICKER = PREFIX + 'Picker.'
+CUSTOM = PREFIX + 'Custom.'
 CUSTOM_SETTING = 'Custom'
 DEFAULT_STOPS = ('080C14', '111923', 'F5C27A', 'F5C27A')
 DEFAULT = {
@@ -199,6 +201,15 @@ def _custom_path():
     return _profile_dir('script.starlight') / 'custom-theme.json'
 
 
+def custom_signature():
+    """Identity of custom-theme.json: (mtime_ns, size, inode), or None when the file is absent."""
+    try:
+        stat = _custom_path().stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
 def load_custom_stops():
     path = _custom_path()
     try:
@@ -225,15 +236,18 @@ def save_custom_stops(stops):
     return cleaned
 
 
-def project_custom_strings(stops):
-    """Push derived Manual ARGB strings into Skin.String(Theme.Custom.*) for live preview/use."""
+def project_custom_strings(stops, window=None):
+    """Publish derived Manual ARGB values and hex_1..hex_4 as Starlight.Theme.Custom.* Home properties.
+
+    Window properties change in memory. Skin strings would rewrite guisettings.xml once per key.
+    """
+    window = window or home()
     argb, _ = derive_custom_colors(stops)
-    for key, value in argb.items():
-        if xbmc.getInfoLabel(f'Skin.String(Theme.Custom.{key})') != value:
-            xbmc.executebuiltin(f'Skin.SetString(Theme.Custom.{key},{value})')
-    for idx, stop in enumerate(stops, 1):
-        if xbmc.getInfoLabel(f'Skin.String(Theme.Custom.hex_{idx})') != stop:
-            xbmc.executebuiltin(f'Skin.SetString(Theme.Custom.hex_{idx},{stop})')
+    values = dict(argb)
+    values.update((f'hex_{idx}', stop) for idx, stop in enumerate(stops, 1))
+    for key, value in values.items():
+        if window.getProperty(CUSTOM + key) != value:
+            window.setProperty(CUSTOM + key, value)
 
 
 def read(path):
@@ -254,10 +268,12 @@ def catalog():
         return []
 
 
-def current(rows):
-    value = xbmc.getInfoLabel('Skin.CurrentColourTheme')
+def current(rows, value=None, stops=None):
+    """The active theme row. Callers that already read the setting or Manual stops pass them in."""
+    if value is None:
+        value = xbmc.getInfoLabel('Skin.CurrentColourTheme')
     if value == CUSTOM_SETTING:
-        stops = load_custom_stops()
+        stops = list(stops) if stops else load_custom_stops()
         _, roles = derive_custom_colors(stops)
         return {
             'id': 'custom',
@@ -270,8 +286,28 @@ def current(rows):
     return next((row for row in rows if row['setting'] == value), DEFAULT)
 
 
+# Parsed palettes by theme identity. A skin reload clears the cache through Starlight.Theme.Refresh.
+_palettes = {}
+
+
 def palette_info(theme):
     """Return (stops4, accent, accent2, focus_glow, backdrop_tint) as 6-digit uppercase hex."""
+    if theme.get('setting') == CUSTOM_SETTING:
+        stops = tuple(theme.get('stops') or load_custom_stops())
+        key = (CUSTOM_SETTING, stops)
+    else:
+        raw_stops = theme.get('stops')
+        key = (theme['setting'], theme['name'], tuple(raw_stops) if isinstance(raw_stops, list) else None)
+    if key not in _palettes:
+        palette = _parse_palette(theme)
+        if palette is None:
+            # Keep the fallback out of the cache, so the next call reads the skin file again.
+            return DEFAULT_STOPS, DEFAULT['roles']['accent'], DEFAULT['roles']['accent_2'], DEFAULT['roles']['focus_glow'], DEFAULT['roles']['backdrop_tint']
+        _palettes[key] = palette
+    return _palettes[key]
+
+
+def _parse_palette(theme):
     if theme.get('setting') == CUSTOM_SETTING:
         stops = theme.get('stops') or load_custom_stops()
         _, roles = derive_custom_colors(stops)
@@ -294,7 +330,7 @@ def palette_info(theme):
             return stops, accent, accent2, glow, backdrop
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, ET.ParseError):
         pass
-    return DEFAULT_STOPS, DEFAULT['roles']['accent'], DEFAULT['roles']['accent_2'], DEFAULT['roles']['focus_glow'], DEFAULT['roles']['backdrop_tint']
+    return None
 
 
 def accents(theme):
@@ -330,9 +366,11 @@ def write_visualiser_palette(stops, mode_idx):
         pass
 
 
-def sync_visualiser(theme):
-    stops, accent, accent2, _, _ = palette_info(theme)
-    mode_idx = _visualiser_mode_index()
+def sync_visualiser(theme, palette=None, mode_idx=None):
+    """Write palette.txt and the visualiser settings. A caller with a computed palette passes the palette."""
+    stops, accent, accent2, _, _ = palette or palette_info(theme)
+    if mode_idx is None:
+        mode_idx = _visualiser_mode_index()
     write_visualiser_palette(stops, mode_idx)
     if xbmc.getCondVisibility('System.HasAddon(visualization.starlight)'):
         addon = xbmcaddon.Addon('visualization.starlight')
@@ -417,10 +455,11 @@ def _wait_for_visible(control):
 
 
 def restore():
-    project_custom_strings(load_custom_stops())
     rows = catalog()
     theme = current(rows)
     window = home()
+    if theme['setting'] == CUSTOM_SETTING:
+        project_custom_strings(theme['stops'], window)
     previous_group = window.getProperty(PICKER + 'Group') or 'single'
     if theme['group'] == 'manual':
         publish(window, PICKER + 'Group', 'manual')
@@ -477,11 +516,12 @@ def edit_manual_slot(args):
         chosen = swatches[choice - 1][1]
     stops[slot - 1] = chosen
     save_custom_stops(stops)
-    project_custom_strings(stops)
     window = home()
+    project_custom_strings(stops, window)
     publish(window, PREFIX + 'Refresh', 'true')
     if xbmc.getInfoLabel('Skin.CurrentColourTheme') == CUSTOM_SETTING:
-        sync_visualiser(current(catalog()))
+        # The Manual theme needs no catalog rows.
+        sync_visualiser(current((), CUSTOM_SETTING, stops))
 
 
 def copy_from_preset():
@@ -496,13 +536,12 @@ def copy_from_preset():
     if choice < 0:
         return
     chosen = rows[choice]
-    stops = list(chosen.get('stops') or DEFAULT_STOPS)
-    save_custom_stops(stops)
-    project_custom_strings(stops)
+    stops = save_custom_stops(chosen.get('stops') or DEFAULT_STOPS)
     window = home()
+    project_custom_strings(stops, window)
     publish(window, PREFIX + 'Refresh', 'true')
     if xbmc.getInfoLabel('Skin.CurrentColourTheme') == CUSTOM_SETTING:
-        sync_visualiser(current(rows))
+        sync_visualiser(current(rows, CUSTOM_SETTING, stops))
 
 
 def select_visualiser_mode():
@@ -526,29 +565,61 @@ def select_visualiser_mode():
 
 
 class ThemeService:
-    def __init__(self):
-        self.rows = catalog()
-        self.sent = None
+    """Publish theme properties and sync the visualiser when the theme state changes.
 
-    def refresh(self):
+    refresh() runs on every service tick. A steady state costs a few in-memory label and property
+    reads: no file, XML or JSON reads and no property writes. The service checks custom-theme.json
+    on a slow FALLBACK cadence, and at once after Starlight.Theme.Refresh or a forced refresh.
+    """
+    FALLBACK = 2.0
+
+    def __init__(self):
+        self.window = home()
+        self.rows = catalog()
+        self.sent = self.key = self.name = None
+        self.custom = self.stops = None
+        self.checked = 0.0
+        if xbmc.getSkinDir() == 'skin.starlight':
+            # Manual preview and the Manual theme read these properties from the first frame.
+            self.custom_stops()
+
+    def custom_stops(self):
+        """Reproject the Manual properties after a custom-theme.json change or a property loss."""
+        signature = custom_signature()
+        if (signature != self.custom or not self.stops
+                or self.window.getProperty(CUSTOM + 'hex_1') != self.stops[0]):
+            self.stops = load_custom_stops()
+            project_custom_strings(self.stops, self.window)
+            self.custom = signature
+        return self.stops
+
+    def refresh(self, force=False):
         if xbmc.getSkinDir() != 'skin.starlight':
-            self.sent = None
+            self.sent = self.key = None
             return
-        window = home()
-        loaded = window.getProperty(PREFIX + 'Refresh') == 'true'
+        window = self.window
+        loaded = force or window.getProperty(PREFIX + 'Refresh') == 'true'
         if loaded:
             publish(window, PREFIX + 'Refresh', '')
             self.rows = catalog()
-        theme = current(self.rows)
-        if theme['setting'] == CUSTOM_SETTING:
-            project_custom_strings(theme['stops'])
-        installed = xbmc.getCondVisibility('System.HasAddon(visualization.starlight)')
-        stops, accent, accent2, glow, backdrop = palette_info(theme)
+            _palettes.clear()
+        now = time.monotonic()
+        if loaded or now >= self.checked + self.FALLBACK:
+            self.checked = now
+            self.custom_stops()
+        setting = xbmc.getInfoLabel('Skin.CurrentColourTheme')
         mode_idx = _visualiser_mode_index()
+        installed = xbmc.getCondVisibility('System.HasAddon(visualization.starlight)')
+        key = (setting, self.custom if setting == CUSTOM_SETTING else None, mode_idx, installed)
+        if not loaded and key == self.key and window.getProperty(PREFIX + 'Name') == self.name:
+            return
+        theme = current(self.rows, setting, self.stops)
+        palette = palette_info(theme)
+        stops, accent, accent2, glow, backdrop = palette
         state = (theme['setting'], stops, mode_idx, installed)
-        if (loaded or self.sent != state
-                or window.getProperty(PREFIX + 'Name') != theme['name']):
-            for key, value in (
+        changed = loaded or self.sent != state or window.getProperty(PREFIX + 'Name') != theme['name']
+        if changed:
+            for name, value in (
                 ('Name', theme['name']),
                 ('Accent', accent),
                 ('Accent2', accent2),
@@ -559,14 +630,17 @@ class ThemeService:
                 ('Stop3', stops[2]),
                 ('Stop4', stops[3]),
             ):
-                publish(window, PREFIX + key, value)
+                publish(window, PREFIX + name, value)
+        # Reopen the Theme Picker before the slower visualiser setting writes.
+        if loaded and window.getProperty(PICKER + 'Pending') == theme['name']:
+            xbmc.executebuiltin('ActivateWindow(11108)')
+        if changed:
             write_visualiser_palette(stops, mode_idx)
             if installed:
                 try:
-                    sync_visualiser(theme)
+                    sync_visualiser(theme, palette, mode_idx)
                 except RuntimeError:
-                    self.sent = None
+                    self.sent = self.key = None
                     return
             self.sent = state
-        if loaded and window.getProperty(PICKER + 'Pending') == theme['name']:
-            xbmc.executebuiltin('ActivateWindow(11108)')
+        self.key, self.name = key, theme['name']

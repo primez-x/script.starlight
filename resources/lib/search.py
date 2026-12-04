@@ -7,7 +7,7 @@ import xbmc
 import xbmcgui
 
 from .actions import ARTIST_ROUTES, music_window, spotify_id, spotify_search
-from .kodi import RpcError, home, join_names, positive_id, publish, rpc, words
+from .kodi import RpcError, home, join_names, positive_id, publish, rpc, rpc_batch, words
 
 ROWS = ('top', 'movies', 'tvshows', 'episodes', 'music', 'spotify', 'people',
         'collections', 'genres', 'plex')
@@ -17,13 +17,33 @@ SHAPES = {'movie': 'poster', 'tvshow': 'poster', 'episode': 'landscape',
           'set': 'poster', 'genre': 'square'}
 PREFIX = 'Starlight.Search.'
 PKC = 'plugin://plugin.video.plexkodiconnect/starlight/'
+PAGE = 200
+# Movies and shows carry full cast lists, so actor scans read at most this many pages per library.
+ACTOR_PAGES = 2
+# Library.HasContent() names. Kodi caches each answer until the next library scan or clean.
+CONTENT = {'movie': 'movies', 'tvshow': 'tvshows', 'episode': 'tvshows', 'song': 'music',
+           'album': 'music', 'artist': 'music', 'set': 'movies'}
+SOURCES = (
+    ('VideoLibrary.GetMovies', 'movies', 'movie', ['title', 'art', 'year', 'playcount', 'resume']),
+    ('VideoLibrary.GetTVShows', 'tvshows', 'tvshow', ['title', 'art', 'year', 'playcount', 'episode', 'watchedepisodes']),
+    ('VideoLibrary.GetEpisodes', 'episodes', 'episode', ['title', 'art', 'playcount', 'resume', 'season', 'episode', 'showtitle']),
+    ('AudioLibrary.GetSongs', 'songs', 'song', ['title', 'art', 'artist', 'album', 'playcount']),
+    ('AudioLibrary.GetAlbums', 'albums', 'album', ['title', 'art', 'artist', 'playcount']),
+    ('AudioLibrary.GetArtists', 'artists', 'artist', ['art', 'thumbnail']),
+    ('VideoLibrary.GetMovieSets', 'sets', 'set', ['title', 'art', 'playcount']),
+)
+GENRES = (('movie', 'movies'), ('tvshow', 'tvshows'), ('music', 'music'))
 
 
-def matches(query, title):
-    needles, haystack = words(query), words(title)
+def found(needles, haystack):
+    """True when the query words start consecutive title words."""
     return bool(needles) and any(
         all(haystack[start + offset].startswith(word) for offset, word in enumerate(needles))
         for start in range(len(haystack) - len(needles) + 1))
+
+
+def matches(query, title):
+    return found(words(query), words(title))
 
 
 def row_name(record):
@@ -35,26 +55,38 @@ def row_name(record):
             'person': 'people', 'set': 'collections', 'genre': 'genres'}[record['type']]
 
 
-def rank_key(record):
+def rank_key(record, title_words=None):
     kind = record['type']
     tier = 1 if kind in ('person', 'artist') else 2 if kind in ('set', 'genre') else 0
     resume = (record.get('resume') or {}).get('position', 0)
     progress = record.get('inprogress') or resume > 0
     status = 0 if progress else 2 if record.get('playcount', 0) > 0 else 1
     source_rank = 0 if record['source'] == 'library' else 1
-    return tier, status, source_rank, words(record['title']), record['source'], kind, str(record['id'])
+    if title_words is None:
+        title_words = words(record['title'])
+    return tier, status, source_rank, title_words, record['source'], kind, str(record['id'])
+
+
+def canonical(record):
+    return json.dumps(record, sort_keys=True)
 
 
 def rank(query, records):
     rows = {name: [] for name in ROWS}
+    needles = words(query)
     unique = {}
-    # Canonical duplicates and stable sort remove dependence on provider order.
-    for record in sorted(records, key=lambda value: json.dumps(value, sort_keys=True)):
-        if (record.get('type') not in SHAPES or record.get('source') not in ('library', 'spotify', 'plex')
-                or not matches(query, record.get('title'))):
+    # Filter first. Among duplicates keep the smallest canonical record, so provider order never matters.
+    for record in records:
+        if record.get('type') not in SHAPES or record.get('source') not in ('library', 'spotify', 'plex'):
             continue
-        unique.setdefault((record['source'], record['type'], str(record['id'])), record)
-    for record in sorted(unique.values(), key=rank_key):
+        title_words = words(record.get('title'))
+        if not found(needles, title_words):
+            continue
+        key = (record['source'], record['type'], str(record['id']))
+        held = unique.get(key)
+        if held is None or canonical(record) < canonical(held[0]):
+            unique[key] = record, title_words
+    for record, title_words in sorted(unique.values(), key=lambda pair: rank_key(*pair)):
         name = row_name(record)
         rows[name].append(record)
         if name != 'plex':
@@ -62,19 +94,32 @@ def rank(query, records):
     return rows
 
 
-def pages(method, key, params, current):
-    start = 0
+def pages(method, key, params, current, first=None, limit=None):
+    """Yield items page by page. first is a prefetched first page; limit caps the page count."""
+    start, count = 0, 0
     while current():
-        result = rpc(method, **params, limits={'start': start, 'end': start + 200})
+        if first is not None:
+            result, first = first, None
+        else:
+            result = rpc(method, **params, limits={'start': start, 'end': start + PAGE})
         items = result.get(key, [])
         if not isinstance(items, list):
             raise RpcError(method)
         yield from items
+        count += 1
         limits = result.get('limits', {})
         end = limits.get('end', start + len(items))
-        if not items or end <= start or end >= limits.get('total', end):
+        if not items or end <= start or end >= limits.get('total', end) or limit and count >= limit:
             break
         start = end
+
+
+def has_content(library):
+    return xbmc.getCondVisibility('Library.HasContent(%s)' % library)
+
+
+def text_filter(field, term):
+    return {'field': field, 'operator': 'contains', 'value': term}
 
 
 def library_record(item, kind):
@@ -95,52 +140,65 @@ def library_record(item, kind):
 
 def collect(query, spotify=False, plex=False, current=lambda: True):
     records, errors = [], set()
-    if not words(query):
+    needles = words(query)
+    if not needles:
         return records, errors
-    # Contains selects candidates. The ranker enforces word-start matches.
+    # Contains selects candidates. The ranker enforces word-start matches. Only the first word
+    # filters: Kodi compares raw text, so "miserables" in the filter would miss "Misérables".
     term = query.strip().split()[0]
-    title_filter = {'field': 'title', 'operator': 'contains', 'value': term}
-    sources = (
-        ('VideoLibrary.GetMovies', 'movies', 'movie', ['title', 'art', 'year', 'playcount', 'resume']),
-        ('VideoLibrary.GetTVShows', 'tvshows', 'tvshow', ['title', 'art', 'year', 'playcount', 'episode', 'watchedepisodes']),
-        ('VideoLibrary.GetEpisodes', 'episodes', 'episode', ['title', 'art', 'playcount', 'resume', 'season', 'episode', 'showtitle']),
-        ('AudioLibrary.GetSongs', 'songs', 'song', ['title', 'art', 'artist', 'album', 'playcount']),
-        ('AudioLibrary.GetAlbums', 'albums', 'album', ['title', 'art', 'artist', 'playcount']),
-        ('AudioLibrary.GetArtists', 'artists', 'artist', ['art', 'thumbnail']),
-        ('VideoLibrary.GetMovieSets', 'sets', 'set', ['title', 'art', 'playcount']),
-    )
-    for method, key, kind, fields in sources:
-        if not current():
-            return records, errors
+    plans = []
+    for method, key, kind, fields in SOURCES:
+        if not has_content(CONTENT[kind]):
+            continue
         params = {'properties': fields}
         if kind != 'set':
-            params['filter'] = ({'field': 'artist', 'operator': 'contains', 'value': term}
-                                if kind == 'artist' else
-                                {'field': 'album', 'operator': 'contains', 'value': term}
-                                if kind == 'album' else title_filter)
+            params['filter'] = text_filter('artist' if kind == 'artist' else 'album' if kind == 'album' else 'title', term)
+        plans.append((method, key, kind, params))
+    for media, library in GENRES:
+        if has_content(library):
+            method = 'AudioLibrary.GetGenres' if media == 'music' else 'VideoLibrary.GetGenres'
+            plans.append((method, 'genres', 'genre:' + media, {} if media == 'music' else {'type': media}))
+    if not current():
+        return records, errors
+    # One JSON-RPC batch reads the first page of every library source.
+    firsts = rpc_batch([(method, dict(params, limits={'start': 0, 'end': PAGE}))
+                        for method, key, kind, params in plans]) if plans else []
+    genres = []
+    for (method, key, kind, params), first in zip(plans, firsts):
+        if kind.startswith('genre:'):
+            genres.append((method, kind[len('genre:'):], params, first))
+            continue
+        if not current():
+            return records, errors
         try:
-            for item in pages(method, key, params, current):
+            if isinstance(first, RpcError):
+                raise first
+            for item in pages(method, key, params, current, first):
                 records.append(library_record(item, kind))
         except (RpcError, KeyError, TypeError, ValueError):
             errors.add(row_name({'type': kind, 'source': 'library'}))
-    # Kodi exposes actor filters on movies and shows, rather than an actor RPC.
-    for method, key in (('VideoLibrary.GetMovies', 'movies'), ('VideoLibrary.GetTVShows', 'tvshows')):
+    # Kodi exposes actor filters on movies and shows, rather than an actor RPC. A one-letter
+    # query would read the cast of nearly every title, so people need two letters.
+    if len(needles) > 1 or len(needles[0]) > 1:
+        for method, key, library in (('VideoLibrary.GetMovies', 'movies', 'movies'),
+                                     ('VideoLibrary.GetTVShows', 'tvshows', 'tvshows')):
+            if not current() or not has_content(library):
+                continue
+            try:
+                params = {'filter': text_filter('actor', term), 'properties': ['cast']}
+                for item in pages(method, key, params, current, limit=ACTOR_PAGES):
+                    for actor in item.get('cast', []):
+                        if found(needles, words(actor.get('name'))):
+                            records.append({'id': actor['name'], 'title': actor['name'],
+                                            'type': 'person', 'source': 'library',
+                                            'art': {'thumb': actor.get('thumbnail', '')}})
+            except (RpcError, KeyError, TypeError, ValueError):
+                errors.add('people')
+    for method, media, params, first in genres:
         try:
-            params = {'filter': {'field': 'actor', 'operator': 'contains', 'value': term},
-                      'properties': ['cast']}
-            for item in pages(method, key, params, current):
-                for actor in item.get('cast', []):
-                    if matches(query, actor.get('name')):
-                        records.append({'id': actor['name'], 'title': actor['name'],
-                                        'type': 'person', 'source': 'library',
-                                        'art': {'thumb': actor.get('thumbnail', '')}})
-        except (RpcError, KeyError, TypeError, ValueError):
-            errors.add('people')
-    for media in ('movie', 'tvshow', 'music'):
-        method = 'AudioLibrary.GetGenres' if media == 'music' else 'VideoLibrary.GetGenres'
-        params = {} if media == 'music' else {'type': media}
-        try:
-            for item in pages(method, 'genres', params, current):
+            if isinstance(first, RpcError):
+                raise first
+            for item in pages(method, 'genres', params, current, first):
                 record = library_record(item, 'genre')
                 record['id'] = media + ':' + record['id']
                 record['media'] = media
@@ -198,6 +256,26 @@ def provider_record(item, source, kind):
             'duration': item.get('duration', 0), 'year': item.get('year', 0)}
 
 
+def provider_rows(query, source, kind, current):
+    """Records and errors for one provider source. Runs on a worker thread."""
+    records, errors = [], set()
+    if not current():
+        return records, errors
+    try:
+        items = (spotify_search(kind, query, current) if source == 'spotify' else
+                 pages('Files.GetDirectory', 'files', {
+                     'directory': PKC + 'search?' + urlencode({'query': query}),
+                     'media': 'video', 'properties': ['title', 'artist', 'year', 'art']}, current))
+        for item in items:
+            try:
+                records.append(provider_record(item, source, kind or item.get('type', 'movie')))
+            except (ValueError, KeyError, TypeError):
+                errors.add(source)
+    except (RpcError, TypeError, ValueError):
+        errors.add(source)
+    return records, errors
+
+
 def collect_providers(query, spotify, plex, current):
     records, errors = [], set()
     sources = []
@@ -205,21 +283,20 @@ def collect_providers(query, spotify, plex, current):
         sources.extend(('spotify', kind) for kind in ('song', 'album', 'artist'))
     if plex and xbmc.getCondVisibility('System.HasAddon(plugin.video.plexkodiconnect)'):
         sources.append(('plex', None))
-    for source, kind in sources:
-        if not current():
-            break
-        try:
-            items = (spotify_search(kind, query, current) if source == 'spotify' else
-                     pages('Files.GetDirectory', 'files', {
-                         'directory': PKC + 'search?' + urlencode({'query': query}),
-                         'media': 'video', 'properties': ['title', 'artist', 'year', 'art']}, current))
-            for item in items:
-                try:
-                    records.append(provider_record(item, source, kind or item.get('type', 'movie')))
-                except (ValueError, KeyError, TypeError):
-                    errors.add(source)
-        except (RpcError, TypeError, ValueError):
-            errors.add(source)
+    if len(sources) == 1:
+        results = [provider_rows(query, *sources[0], current)]
+    elif sources:
+        # Provider plugins answer slowly and independently, so the sources run in parallel.
+        # Results merge in source order, so the output never depends on thread timing.
+        # A local import keeps concurrent.futures out of search.select.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
+            results = list(pool.map(lambda pair: provider_rows(query, pair[0], pair[1], current), sources))
+    else:
+        results = []
+    for more, failed in results:
+        records.extend(more)
+        errors |= failed
     return records, errors
 
 
@@ -228,7 +305,7 @@ def target(args):
     control = positive_id(args.get('control', '510'))
     if window > 99999 or control > 99999:
         raise ValueError('The window or control ID exceeds the supported range.')
-    return xbmcgui.Window(window), control
+    return window, control
 
 
 def list_item(record):
@@ -257,6 +334,14 @@ def list_item(record):
         tag.setAlbum(record.get('album', ''))
         tag.setDuration(record.get('duration', 0))
     return item
+
+
+def recent_queries(window):
+    try:
+        recent = json.loads(window.getProperty(PREFIX + 'Recent') or '[]')
+    except ValueError:
+        return []
+    return recent if isinstance(recent, list) else []
 
 
 def run(args):
@@ -298,7 +383,8 @@ def run(args):
             complete = stage(True)
             return
         # The skin owns live state. Every worker writes only a generation slot.
-        if xbmc.Monitor().waitForAbort(.15) or not current():
+        # A Recent query is complete, so only typed queries wait out the keystroke debounce.
+        if (raw_query not in recent_queries(win) and xbmc.Monitor().waitForAbort(.15)) or not current():
             return
         records, errors = collect(query, False, False, current)
         if not current():
@@ -309,7 +395,8 @@ def run(args):
         more, failed = collect_providers(query, args.get('spotify', 'true') == 'true',
                                         args.get('plex', 'false') == 'true', current)
         if current():
-            rows = rank(query, records + more)
+            if more:
+                rows = rank(query, records + more)
             errors |= failed
             complete = stage(True)
     except Exception:
@@ -416,14 +503,15 @@ def activate(record):
 def select(args):
     if set(args) - {'window', 'control'}:
         raise ValueError('Unknown selection argument.')
-    window, control = target(args)
+    _, control = target(args)
     raw = xbmc.getInfoLabel(f'Container({control}).ListItem.Property({PREFIX}Record)')
     if not raw:
         return
     record = json.loads(raw)
     activate(record)
-    query = home().getProperty(PREFIX + 'Query')
+    win = home()
+    query = win.getProperty(PREFIX + 'Query')
     if query:
-        recent = json.loads(home().getProperty(PREFIX + 'Recent') or '[]')
+        recent = json.loads(win.getProperty(PREFIX + 'Recent') or '[]')
         recent = [query] + [value for value in recent if value != query]
-        publish(home(), PREFIX + 'Recent', json.dumps(recent[:10], ensure_ascii=False))
+        publish(win, PREFIX + 'Recent', json.dumps(recent[:10], ensure_ascii=False))

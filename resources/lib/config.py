@@ -17,13 +17,15 @@ from urllib.parse import quote as url_quote, unquote, urlsplit
 import xbmc
 import xbmcvfs
 
-from .kodi import RpcError, rpc
+from .kodi import RpcError, home, rpc
 
 PROFILE_DIR = 'special://profile/addon_data/script.starlight/'
 CONFIG_FILE = 'home.json'
 REJECTED_FILE = 'home.json.rejected'
 APPLIED = 'Starlight.Config.Applied'
 STATUS = 'Starlight.Config.Status'
+# Home window property: the file, manifest and skin state that the last healthy projection saw.
+SIGNATURE = 'Starlight.Config.Signature'
 SKIN = 'skin.starlight'
 HUB = 'Starlight.Hub'
 HUB_ID = 'Starlight.Hub.Id'
@@ -294,29 +296,34 @@ def quote(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def skin_set(name, value):
+def skin_set(name, value, wait=True):
     require_skin()
     if value:
-        xbmc.executebuiltin('Skin.SetString(' + quote(name) + ',' + quote(value) + ')', True)
+        xbmc.executebuiltin('Skin.SetString(' + quote(name) + ',' + quote(value) + ')', wait)
     else:
-        xbmc.executebuiltin('Skin.Reset(' + quote(name) + ')', True)
+        xbmc.executebuiltin('Skin.Reset(' + quote(name) + ')', wait)
 
 
 def skin_set_many(values, applied=None):
-    """Apply changed keys with stock Kodi builtins, clearing Applied first and setting Applied last."""
+    """Apply changed keys with stock Kodi builtins, clearing Applied first and setting Applied last.
+
+    Kodi runs builtins in FIFO order on the GUI thread. Every write except the last is posted
+    without a wait, and the last write waits, so the batch costs one GUI round trip.
+    """
     require_skin()
     if not values:
         return
+    writes = []
     if applied is not None and skin_get(APPLIED):
-        skin_set(APPLIED, '')
-    for name in sorted(values):
-        if name == APPLIED:
-            continue
-        skin_set(name, values[name])
+        writes.append((APPLIED, ''))
+    writes.extend((name, values[name]) for name in sorted(values) if name != APPLIED)
     if applied is not None:
-        skin_set(APPLIED, applied)
+        writes.append((APPLIED, applied))
     elif APPLIED in values:
-        skin_set(APPLIED, values[APPLIED])
+        writes.append((APPLIED, values[APPLIED]))
+    last = len(writes) - 1
+    for index, (name, value) in enumerate(writes):
+        skin_set(name, value, index == last)
     verify = dict(values)
     if applied is not None:
         verify[APPLIED] = applied
@@ -374,11 +381,31 @@ def manifest_adapter(row, seen):
     return row
 
 
-def skin_config():
-    """Hub and widget slots plus the available adapters by id, from the skin manifest. One parser
-    serves both. An adapter whose required add-on is missing or disabled is left out."""
+def file_identity(path):
+    """(mtime_ns, size, inode) of a file, or None when the file is absent."""
+    try:
+        stat = os.stat(str(path))
+    except OSError:
+        return None
+    return [stat.st_mtime_ns, stat.st_size, stat.st_ino]
+
+
+def manifest_path():
+    return Path(xbmcvfs.translatePath(MANIFEST))
+
+
+# The last valid manifest: (file identity, slots, adapter rows). A changed file is parsed again.
+_manifest = None
+
+
+def manifest():
+    """Validated slots and adapter rows from the skin manifest. One parser serves every caller."""
+    global _manifest
     require_skin()
-    path = Path(xbmcvfs.translatePath(MANIFEST))
+    path = manifest_path()
+    identity = file_identity(path)
+    if identity is not None and _manifest is not None and _manifest[0] == identity:
+        return _manifest[1], _manifest[2]
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
@@ -390,6 +417,19 @@ def skin_config():
         raise manifest_error('the slot counts or the adapter list are bad')
     seen = set()
     rows = [manifest_adapter(row, seen) for row in data['adapters']]
+    _manifest = identity, (data['hub_slots'], data['widget_slots']), rows
+    return _manifest[1], rows
+
+
+def manifest_slots():
+    """Hub and widget slot counts only, with no add-on checks or label lookups."""
+    return manifest()[0]
+
+
+def skin_config():
+    """Hub and widget slots plus the available adapters by id, from the skin manifest. An adapter
+    whose required add-on is missing or disabled is left out."""
+    slots, rows = manifest()
     adapters = {}
     for row in rows:
         if row['requires'] and not xbmc.getCondVisibility('System.AddonIsEnabled(%s)' % row['requires']):
@@ -399,11 +439,11 @@ def skin_config():
         adapters[row['id']] = {'label': prefix + (xbmc.getLocalizedString(row['label']) or row['id']),
                                'path': row['path'], 'target': row['target'],
                                'feature': row['feature'], 'tiles': row['tiles']}
-    return (data['hub_slots'], data['widget_slots']), adapters
+    return slots, adapters
 
 
 def capacity():
-    return skin_config()[0]
+    return manifest_slots()
 
 
 def registry():
@@ -588,13 +628,14 @@ def publish(doc, adapters, slots):
 
 
 def widget_layouts(doc):
-    return {widget['id']: (widget['layout'], json.dumps(widget['source'], sort_keys=True)) for widget in doc['widgets']}
+    # Sources hold only strings, so a shallow copy is a snapshot that an edit cannot change.
+    return {widget['id']: (widget['layout'], dict(widget['source'])) for widget in doc['widgets']}
 
 
 def reject_new_boards(doc, before, adapters):
     """A Board that already existed stays stored and projects as unsupported. A new one must work."""
     for widget in doc['widgets']:
-        key = (widget['layout'], json.dumps(widget['source'], sort_keys=True))
+        key = (widget['layout'], widget['source'])
         if widget['layout'] == 'board' and before.get(widget['id']) != key and not board_capable(widget['source'], adapters):
             raise ConfigError('Board needs a source with Board support. Choose Row or Hero.')
 
@@ -603,7 +644,6 @@ def commit(edit):
     """Apply one stable-id edit to the latest document. Lookups and dialogs happen before this call."""
     require_skin()
     slots, adapters = skin_config()
-    names = set(icons())
     with locked():
         doc = read() or default_config()
         before, boards = icon_set(doc), widget_layouts(doc)
@@ -616,18 +656,51 @@ def commit(edit):
             raise
         except (ValueError, TypeError, KeyError) as error:
             raise ConfigError('That change is not valid.') from error
-        if not icon_set(doc) - before <= names:
+        added = icon_set(doc) - before
+        # List the skin icons only when the edit adds an icon name.
+        if added and not added <= set(icons()):
             raise ConfigError('That icon is not in the skin.')
         reject_new_boards(doc, boards, adapters)
         write_atomic(config_path(), serialized)
         structural = publish(doc, adapters, slots)
+        remember('ok')
     mark_reload(structural)
     return doc
 
 
+def signature():
+    """The state a healthy projection depends on: home.json and manifest identity, Applied,
+    Status, and the enabled state of each add-on that an adapter requires."""
+    rows = manifest()[1]
+    requires = sorted({row['requires'] for row in rows if row['requires']})
+    return [file_identity(config_path()), file_identity(manifest_path()), skin_get(APPLIED), skin_get(STATUS),
+            [[name, xbmc.getCondVisibility('System.AddonIsEnabled(%s)' % name)] for name in requires]]
+
+
+def remember(result):
+    home().setProperty(SIGNATURE, json.dumps({'state': signature(), 'result': result}))
+
+
+def unchanged():
+    """The result of the last repair when no signature input changed since, else None."""
+    try:
+        saved = json.loads(home().getProperty(SIGNATURE) or 'null')
+    except ValueError:
+        return None
+    if isinstance(saved, dict) and saved.get('result') in ('ok', 'damaged') and saved.get('state') == signature():
+        return saved['result']
+    return None
+
+
 def repair():
-    """Build or rebuild the skin strings. A damaged file is kept and reported, never replaced."""
+    """Build or rebuild the skin strings. A damaged file is kept and reported, never replaced.
+
+    An unchanged Home returns at once: no file read, no lock and no skin string scan.
+    """
     require_skin()
+    result = unchanged()
+    if result:
+        return result
     slots, adapters = skin_config()
     with locked():
         raw = read_raw()
@@ -644,12 +717,14 @@ def repair():
                         skin_set(STATUS, 'damaged')
                     if any(skin_get(name) != value for name, value in changed.items()):
                         raise ConfigError('Kodi did not save the Starlight Home settings.')
+                remember('damaged')
                 return 'damaged'
         else:
             doc = default_config()
             doc['rev'] = 1
             write_atomic(config_path(), dumps(doc))
         structural = publish(doc, adapters, slots)
+        remember('ok')
     mark_reload(structural)
     return 'ok'
 
@@ -668,6 +743,7 @@ def reset(raw):
         write_atomic(rejected_path(), old_bytes)
         write_atomic(config_path(), dumps(doc))
         structural = publish(doc, adapters, slots)
+        remember('ok')
     mark_reload(structural)
 
 
@@ -677,8 +753,10 @@ def active_hub(ident):
     """Resolve the identity captured at click time after any incomplete save is repaired."""
     hub_slots = capacity()[0]
     doc = read()
-    if doc is None or skin_get(APPLIED) != str(doc['rev']):
-        repair()
+    if doc is not None and skin_get(APPLIED) == str(doc['rev']):
+        # A healthy projection needs no lock. A commit clears Applied before the commit projects.
+        return find(shown(doc['hubs'], hub_slots), ident)
+    repair()
     with locked():
         require_skin()
         doc = read()
@@ -726,11 +804,17 @@ def hub_for(hubs, folder):
     either, the one hub whose media window is open owns the page; two such hubs leave the page unmarked.
     Fixed pages keep their native identity."""
     best, size, media = None, 0, []
+    seen = {}
+
+    def active(name):
+        if name not in seen:
+            seen[name] = xbmc.getCondVisibility('Window.IsActive(%s)' % name)
+        return seen[name]
     for hub in hubs:
         action = hub['action']
         if action['t'] not in ('window', 'path') or action['t'] == 'window' and action['w'] in FIXED_PAGES:
             continue
-        if not any(xbmc.getCondVisibility('Window.IsActive(%s)' % name) for name in covered(action)):
+        if not any(active(name) for name in covered(action)):
             continue
         score = 1 if action['t'] == 'window' else len(action['p']) + 1 if folder.startswith(action['p']) else 0
         if score > size:

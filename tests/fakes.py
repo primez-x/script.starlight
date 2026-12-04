@@ -105,8 +105,11 @@ class PlayList:
 
 class Kodi:
     def __init__(self):
-        self.windows, self.labels, self.conditions = {}, {}, set()
+        self.windows, self.labels = {}, {}
+        # A Kodi with movies, shows and music in the library.
+        self.conditions = {'Library.HasContent(movies)', 'Library.HasContent(tvshows)', 'Library.HasContent(music)'}
         self.calls, self.builtins, self.notices, self.infos = [], [], [], []
+        self.batches = []
         self.plays = []
         self.playlists = {0: [], 1: []}
         self.playlist_id, self.position = -1, -1
@@ -119,6 +122,13 @@ class Kodi:
 
     def rpc(self, payload):
         request = json.loads(payload)
+        if isinstance(request, list):
+            # A JSON-RPC 2.0 batch: one reply per request, as Kodi's CJSONRPC::MethodCall answers.
+            self.batches.append([row['method'] for row in request])
+            return json.dumps([json.loads(self.answer(row)) for row in request])
+        return self.answer(request)
+
+    def answer(self, request):
         self.calls.append(request)
         result = self.responses.get(request['method'], {})
         if callable(result):
@@ -146,6 +156,7 @@ class Kodi:
         xbmc.PlayList = lambda identity: PlayList(self, identity)
         xbmc.PLAYLIST_MUSIC = 0
         xbmc.LOGWARNING = 2
+        xbmc.LOGERROR = 4
         xbmc.log = lambda *args: None
         xbmc.Monitor = type('Monitor', (), {'waitForAbort': lambda monitor, timeout: False})
         gui = types.ModuleType('xbmcgui')
