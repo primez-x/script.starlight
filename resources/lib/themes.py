@@ -406,14 +406,26 @@ def apply(name):
         raise
 
 
+def _wait_for_visible(control):
+    monitor = xbmc.Monitor()
+    for _ in range(25):
+        if xbmc.getCondVisibility(f'Control.IsVisible({control})'):
+            return True
+        if not xbmc.getCondVisibility('Window.IsActive(11108)') or monitor.waitForAbort(0.02):
+            return False
+    return xbmc.getCondVisibility(f'Control.IsVisible({control})')
+
+
 def restore():
     project_custom_strings(load_custom_stops())
     rows = catalog()
     theme = current(rows)
     window = home()
+    previous_group = window.getProperty(PICKER + 'Group') or 'single'
     if theme['group'] == 'manual':
         publish(window, PICKER + 'Group', 'manual')
-        xbmc.executebuiltin('SetFocus(630)')
+        if previous_group == 'manual' or _wait_for_visible(630):
+            xbmc.executebuiltin('SetFocus(630)')
         publish(window, PICKER + 'Pending', '')
         return
     group = [row for row in rows if row['group'] == theme['group']]
@@ -429,10 +441,11 @@ def restore():
     offset = max(0, min(max(0, len(group) - 8), index, offset))
     publish(window, PICKER + 'Group', theme['group'])
     control = _group_control(theme['group'])
-    # Kodi preserves the current page when the selected row remains on that page.
-    # Reset the page, select the saved page end, then select the applied row.
-    for position in (0, min(len(group) - 1, offset + 7), index):
-        xbmc.executebuiltin(f'SetFocus({control},{position},absolute)')
+    if previous_group == theme['group'] or _wait_for_visible(control):
+        # Kodi preserves the current page when the selected row remains on that page.
+        # Reset the page, select the saved page end, then select the applied row.
+        for position in (0, min(len(group) - 1, offset + 7), index):
+            xbmc.executebuiltin(f'SetFocus({control},{position},absolute)')
     publish(window, PICKER + 'Pending', '')
 
 

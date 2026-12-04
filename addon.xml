@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="2.1.1" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="2.1.2" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -18,7 +18,10 @@
     <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Sends Like to Spotify Kodi Connect or YTM4K for the current track, routes other music actions through Spotify Kodi Connect, and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v2.1.1
+    <news>v2.1.2
+Theme Picker restore now waits until the target theme list or Manual button becomes visible after a tab switch before focusing that control, preventing focus errors when reopening the Theme Picker from another tab.
+
+v2.1.1
 Keep Manual custom theme primaries neutral smoked charcoal so chosen colours act as accents, rims and subtle edge washes instead of flooding the backdrop.
 
 v2.1.0
