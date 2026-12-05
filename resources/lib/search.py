@@ -18,7 +18,8 @@ SHAPES = {'movie': 'poster', 'tvshow': 'poster', 'episode': 'landscape',
 PREFIX = 'Starlight.Search.'
 PKC = 'plugin://plugin.video.plexkodiconnect/starlight/'
 PAGE = 200
-# Movies and shows carry full cast lists, so actor scans read at most this many pages per library.
+# Movies and shows carry full cast lists, so the staged first response reads at most this many
+# cast pages per library. The final response reads the rest.
 ACTOR_PAGES = 2
 # Library.HasContent() names. Kodi caches each answer until the next library scan or clean.
 CONTENT = {'movie': 'movies', 'tvshow': 'tvshows', 'episode': 'tvshows', 'song': 'music',
@@ -94,9 +95,9 @@ def rank(query, records):
     return rows
 
 
-def pages(method, key, params, current, first=None, limit=None):
-    """Yield items page by page. first is a prefetched first page; limit caps the page count."""
-    start, count = 0, 0
+def pages(method, key, params, current, first=None, limit=None, start=0):
+    """Yield items page by page from start. first is a prefetched first page; limit caps the page count."""
+    count = 0
     while current():
         if first is not None:
             result, first = first, None
@@ -177,23 +178,9 @@ def collect(query, spotify=False, plex=False, current=lambda: True):
                 records.append(library_record(item, kind))
         except (RpcError, KeyError, TypeError, ValueError):
             errors.add(row_name({'type': kind, 'source': 'library'}))
-    # Kodi exposes actor filters on movies and shows, rather than an actor RPC. A one-letter
-    # query would read the cast of nearly every title, so people need two letters.
-    if len(needles) > 1 or len(needles[0]) > 1:
-        for method, key, library in (('VideoLibrary.GetMovies', 'movies', 'movies'),
-                                     ('VideoLibrary.GetTVShows', 'tvshows', 'tvshows')):
-            if not current() or not has_content(library):
-                continue
-            try:
-                params = {'filter': text_filter('actor', term), 'properties': ['cast']}
-                for item in pages(method, key, params, current, limit=ACTOR_PAGES):
-                    for actor in item.get('cast', []):
-                        if found(needles, words(actor.get('name'))):
-                            records.append({'id': actor['name'], 'title': actor['name'],
-                                            'type': 'person', 'source': 'library',
-                                            'art': {'thumb': actor.get('thumbnail', '')}})
-            except (RpcError, KeyError, TypeError, ValueError):
-                errors.add('people')
+    actors, failed = people(query, current)
+    records += actors
+    errors |= failed
     for method, media, params, first in genres:
         try:
             if isinstance(first, RpcError):
@@ -207,6 +194,40 @@ def collect(query, spotify=False, plex=False, current=lambda: True):
             errors.add('genres')
     more, failed = collect_providers(query, spotify, plex, current)
     return records + more, errors | failed
+
+
+def people(query, current, rest=False):
+    """Library actors whose names start with the query words.
+
+    Kodi exposes actor filters on movies and shows, rather than an actor RPC. The staged first
+    response reads at most ACTOR_PAGES cast pages per library and needs two letters, because a
+    one-letter query reads the cast of nearly every title. rest=True reads what the first pass
+    skipped, so the final response holds every match.
+    """
+    records, errors = [], set()
+    needles = words(query)
+    if not needles:
+        return records, errors
+    short = len(needles) == 1 and len(needles[0]) == 1
+    if short and not rest:
+        return records, errors
+    start = ACTOR_PAGES * PAGE if rest and not short else 0
+    term = query.strip().split()[0]
+    for method, key, library in (('VideoLibrary.GetMovies', 'movies', 'movies'),
+                                 ('VideoLibrary.GetTVShows', 'tvshows', 'tvshows')):
+        if not current() or not has_content(library):
+            continue
+        try:
+            params = {'filter': text_filter('actor', term), 'properties': ['cast']}
+            for item in pages(method, key, params, current, limit=None if rest else ACTOR_PAGES, start=start):
+                for actor in item.get('cast', []):
+                    if found(needles, words(actor.get('name'))):
+                        records.append({'id': actor['name'], 'title': actor['name'],
+                                        'type': 'person', 'source': 'library',
+                                        'art': {'thumb': actor.get('thumbnail', '')}})
+        except (RpcError, KeyError, TypeError, ValueError):
+            errors.add('people')
+    return records, errors
 
 
 def provider_record(item, source, kind):
@@ -394,10 +415,11 @@ def run(args):
             return
         more, failed = collect_providers(query, args.get('spotify', 'true') == 'true',
                                         args.get('plex', 'false') == 'true', current)
+        actors, missed = people(query, current, rest=True)
         if current():
-            if more:
-                rows = rank(query, records + more)
-            errors |= failed
+            if more or actors:
+                rows = rank(query, records + actors + more)
+            errors |= failed | missed
             complete = stage(True)
     except Exception:
         # A terminal error lets the owner finish the current Busy state.

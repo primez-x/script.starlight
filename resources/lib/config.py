@@ -668,13 +668,29 @@ def commit(edit):
     return doc
 
 
+ADDON_XML = Path(__file__).resolve().parents[2] / 'addon.xml'
+# The installed script.starlight version, read once per process. Kodi restarts the service after an
+# update, and every RunScript starts a new process, so a process never sees an older version.
+_version = None
+
+
+def version():
+    global _version
+    if _version is None:
+        match = re.search(r'<addon\b[^>]*\bversion="([^"]+)"', ADDON_XML.read_text(encoding='utf-8')
+                          if ADDON_XML.is_file() else '')
+        _version = match[1] if match else ''
+    return _version
+
+
 def signature():
-    """The state a healthy projection depends on: home.json and manifest identity, Applied,
-    Status, and the enabled state of each add-on that an adapter requires."""
+    """The state a healthy projection depends on: the script.starlight version, home.json and
+    manifest identity, Applied, Status, and the enabled state of each add-on that an adapter
+    requires. The version makes an update in the same Kodi session project Home again."""
     rows = manifest()[1]
     requires = sorted({row['requires'] for row in rows if row['requires']})
-    return [file_identity(config_path()), file_identity(manifest_path()), skin_get(APPLIED), skin_get(STATUS),
-            [[name, xbmc.getCondVisibility('System.AddonIsEnabled(%s)' % name)] for name in requires]]
+    return [version(), file_identity(config_path()), file_identity(manifest_path()), skin_get(APPLIED),
+            skin_get(STATUS), [[name, xbmc.getCondVisibility('System.AddonIsEnabled(%s)' % name)] for name in requires]]
 
 
 def remember(result):

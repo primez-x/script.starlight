@@ -250,6 +250,20 @@ def project_custom_strings(stops, window=None):
             window.setProperty(CUSTOM + key, value)
 
 
+def persist_custom_strings(stops):
+    """Write the Manual colours to Skin.String(Theme.Custom.*), the skin's boot fallback.
+
+    Startup and the first Home frames draw before the service publishes the Home properties.
+    Each changed key rewrites guisettings.xml, so only a committed edit or a stale fallback writes.
+    """
+    argb, _ = derive_custom_colors(stops)
+    values = dict(argb)
+    values.update((f'hex_{idx}', stop) for idx, stop in enumerate(stops, 1))
+    for key, value in values.items():
+        if xbmc.getInfoLabel(f'Skin.String(Theme.Custom.{key})') != value:
+            xbmc.executebuiltin(f'Skin.SetString(Theme.Custom.{key},{value})')
+
+
 def read(path):
     stream = xbmcvfs.File('special://skin/' + path)
     try:
@@ -290,8 +304,15 @@ def current(rows, value=None, stops=None):
 _palettes = {}
 
 
+FALLBACK_PALETTE = (DEFAULT_STOPS, DEFAULT['roles']['accent'], DEFAULT['roles']['accent_2'],
+                    DEFAULT['roles']['focus_glow'], DEFAULT['roles']['backdrop_tint'])
+
+
 def palette_info(theme):
-    """Return (stops4, accent, accent2, focus_glow, backdrop_tint) as 6-digit uppercase hex."""
+    """Return (stops4, accent, accent2, focus_glow, backdrop_tint) as 6-digit uppercase hex.
+
+    A failed read returns FALLBACK_PALETTE, which is never cached.
+    """
     if theme.get('setting') == CUSTOM_SETTING:
         stops = tuple(theme.get('stops') or load_custom_stops())
         key = (CUSTOM_SETTING, stops)
@@ -302,7 +323,7 @@ def palette_info(theme):
         palette = _parse_palette(theme)
         if palette is None:
             # Keep the fallback out of the cache, so the next call reads the skin file again.
-            return DEFAULT_STOPS, DEFAULT['roles']['accent'], DEFAULT['roles']['accent_2'], DEFAULT['roles']['focus_glow'], DEFAULT['roles']['backdrop_tint']
+            return FALLBACK_PALETTE
         _palettes[key] = palette
     return _palettes[key]
 
@@ -518,6 +539,7 @@ def edit_manual_slot(args):
     save_custom_stops(stops)
     window = home()
     project_custom_strings(stops, window)
+    persist_custom_strings(stops)
     publish(window, PREFIX + 'Refresh', 'true')
     if xbmc.getInfoLabel('Skin.CurrentColourTheme') == CUSTOM_SETTING:
         # The Manual theme needs no catalog rows.
@@ -539,6 +561,7 @@ def copy_from_preset():
     stops = save_custom_stops(chosen.get('stops') or DEFAULT_STOPS)
     window = home()
     project_custom_strings(stops, window)
+    persist_custom_strings(stops)
     publish(window, PREFIX + 'Refresh', 'true')
     if xbmc.getInfoLabel('Skin.CurrentColourTheme') == CUSTOM_SETTING:
         sync_visualiser(current(rows, CUSTOM_SETTING, stops))
@@ -581,7 +604,8 @@ class ThemeService:
         self.checked = 0.0
         if xbmc.getSkinDir() == 'skin.starlight':
             # Manual preview and the Manual theme read these properties from the first frame.
-            self.custom_stops()
+            # The skin strings carry the next boot; a release before 2.3.0 left them stale.
+            persist_custom_strings(self.custom_stops())
 
     def custom_stops(self):
         """Reproject the Manual properties after a custom-theme.json change or a property loss."""
@@ -643,4 +667,6 @@ class ThemeService:
                     self.sent = self.key = None
                     return
             self.sent = state
-        self.key, self.name = key, theme['name']
+        # A fallback palette leaves the key unset, so the next tick reads the skin file again.
+        self.key = None if palette is FALLBACK_PALETTE else key
+        self.name = theme['name']

@@ -308,6 +308,57 @@ class ThemePerformanceTests(ThemeCase):
         self.assertEqual(self.theme.palette_info(theme)[1], 'EC4899')
         self.assertEqual(reads, [])
 
+    def test_a_failed_palette_read_is_retried_on_the_next_tick(self):
+        self.kodi.labels['Skin.CurrentColourTheme'] = 'Neon'
+        service = self.theme.ThemeService()
+        with patch.object(self.theme.xbmcvfs, 'File', side_effect=OSError):
+            service.refresh()
+        self.assertEqual(self.home.getProperty('Starlight.Theme.Accent'), 'F5C27A')
+        service.refresh()
+        self.assertEqual(self.home.getProperty('Starlight.Theme.Accent'), 'EC4899')
+
+    def skin_strings(self):
+        return [call for call in self.kodi.builtins if call.startswith('Skin.SetString(Theme.Custom.')]
+
+    def store_skin_strings(self):
+        # Kodi stores each Skin.SetString, so the next read returns the written value.
+        written = dict(call[len('Skin.SetString(Theme.Custom.'):-1].split(',', 1) for call in self.skin_strings())
+        for key, value in written.items():
+            self.kodi.labels['Skin.String(Theme.Custom.%s)' % key] = value
+        self.kodi.builtins.clear()
+        return written
+
+    def test_manual_commits_write_the_boot_fallback_strings_once(self):
+        stops = ['0A0A12', '7C3AED', 'EC4899', '22D3EE']
+        argb, _ = self.theme.derive_custom_colors(stops)
+        self.theme.persist_custom_strings(stops)
+        written = self.store_skin_strings()
+        self.assertEqual(written, dict(argb, hex_1='0A0A12', hex_2='7C3AED', hex_3='EC4899', hex_4='22D3EE'))
+        self.theme.persist_custom_strings(stops)
+        self.assertEqual(self.skin_strings(), [])
+        dispatch = importlib.import_module('default').dispatch
+        with patch.object(self.theme.xbmcgui, 'Dialog', return_value=SimpleNamespace(
+            select=lambda title, options: 0,
+            input=lambda title, defaultt='': '12AB34',
+        )):
+            dispatch(['theme.edit', 'slot=1'])
+        self.assertIn('Skin.SetString(Theme.Custom.hex_1,12AB34)', self.skin_strings())
+        # Preview ticks and service refreshes never write a skin string.
+        self.store_skin_strings()
+        service = self.theme.ThemeService()
+        for _ in range(5):
+            service.refresh()
+        self.assertEqual(self.skin_strings(), [])
+
+    def test_service_start_repairs_stale_boot_fallback_strings_for_starlight_only(self):
+        self.theme.save_custom_stops(['0A0A12', '7C3AED', 'EC4899', '22D3EE'])
+        self.kodi.skin = 'skin.other'
+        self.theme.ThemeService()
+        self.assertEqual(self.skin_strings(), [])
+        self.kodi.skin = 'skin.starlight'
+        self.theme.ThemeService()
+        self.assertIn('Skin.SetString(Theme.Custom.hex_4,22D3EE)', self.skin_strings())
+
     def test_picker_reopens_before_visualiser_settings_are_written(self):
         self.kodi.conditions.update({'Window.IsActive(11108)', 'System.HasAddon(visualization.starlight)'})
         self.home.setProperty('Starlight.Theme.Picker.Group', 'single')

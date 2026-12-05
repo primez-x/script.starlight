@@ -9,9 +9,12 @@ from .kodi import RpcError, home, join_names, publish, rpc
 PREFIX = 'Starlight.NextTrack.'
 KEYS = ('Title', 'Artist', 'Album', 'Art', 'Remaining', 'Active', 'Available', 'Progress')
 FIELDS = ['title', 'artist', 'album', 'art', 'file']
-# Seconds between checks while no audio plays or audio is paused. Player and Playlist
+# Seconds between checks while no audio plays or the user paused audio. Player and Playlist
 # notifications wake the service at once.
 IDLE = 30
+# Player events that end a user pause. Kodi also reports speed 0 while audio buffers, without
+# Player.OnPause, so only the pause event allows the IDLE wait.
+RESUME_EVENTS = ('Player.OnResume', 'Player.OnPlay', 'Player.OnAVStart', 'Player.OnStop')
 # Seconds a fetched next queue item stays valid without a Playlist notification.
 QUEUE_TTL = 5
 
@@ -29,6 +32,8 @@ class NextTrackService:
         self.cleared = False
         self.queue = None
         self.generation = 0
+        # True between Player.OnPause and the next resume, play or stop event.
+        self.paused = False
 
     def invalidate(self):
         """Drop the cached next queue item after a Playlist or Player notification."""
@@ -147,7 +152,7 @@ class NextTrackService:
                 self.put('Active', '')
             for key, value in values.items():
                 self.put(key, str(value))
-            if paused:
+            if paused and self.paused:
                 return IDLE
             if active:
                 # Wake when the displayed whole second changes.
@@ -170,4 +175,8 @@ class QueueMonitor(xbmc.Monitor):
         if method.startswith(('Player.', 'Playlist.')):
             if self.service is not None:
                 self.service.invalidate()
+                if method == 'Player.OnPause':
+                    self.service.paused = True
+                elif method in RESUME_EVENTS:
+                    self.service.paused = False
             self.dirty = True

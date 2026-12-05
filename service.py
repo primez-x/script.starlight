@@ -22,6 +22,11 @@ BOARD_EVENTS = ('VideoLibrary.OnUpdate', 'VideoLibrary.OnRemove', 'VideoLibrary.
                 'AudioLibrary.OnUpdate', 'AudioLibrary.OnRemove', 'AudioLibrary.OnScanFinished',
                 'Player.OnStop')
 BOARD_TOKEN = 'Starlight.Board.Token'
+# Home window property that is set only while ServiceMonitor listens. The skin sends NotifyAll while
+# the property is set and RunScript otherwise, so a command sent at boot, during an update restart,
+# or after a crash still runs.
+LIVENESS = 'Starlight.Service'
+SKIN = 'skin.starlight'
 # Seconds before the next try after a failed next-track refresh.
 RETRY = 1.0
 
@@ -116,6 +121,12 @@ def run():
     service.clear()
     due = 0
     failures = {}
+    home = xbmcgui.Window(10000)
+    token = str(time.monotonic_ns())
+    home.setProperty(LIVENESS, token)
+    if xbmc.getSkinDir() == SKIN:
+        # A Home load before this service listened sent its repair to RunScript or lost it.
+        monitor.serial.submit(execute, ['config.repair'])
     try:
         while not monitor.abortRequested():
             guarded('theme', lambda: themes.refresh(force=monitor.take_theme()), failures)
@@ -127,6 +138,9 @@ def run():
             if monitor.waitForAbort(max(.01, min(TICK, due - time.monotonic()))):
                 break
     finally:
+        # A newer service instance may own the property already. Leave its token in place.
+        if home.getProperty(LIVENESS) == token:
+            home.clearProperty(LIVENESS)
         monitor.close()
         service.clear()
 

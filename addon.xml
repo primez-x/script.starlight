@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="2.2.0" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="2.3.0" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -18,7 +18,13 @@
     <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Sends Like to Spotify Kodi Connect or YTM4K for the current track, routes other music actions through Spotify Kodi Connect, and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v2.2.0
+    <news>v2.3.0
+The helper service tells the skin while the service listens, so commands sent at startup or during an update restart still run, and the service checks the Home settings once at start. An update now applies new Home settings rules without a restart.
+Search finds every matching person in large libraries, and one-letter searches find people too. The fast first results still arrive at once.
+Manual theme colours are saved for the next start, so Startup and Home show the right colours from the first frame. A theme that fails to load is read again on the next check.
+The next-track countdown no longer misses a track while the music buffers.
+
+v2.2.0
 Manual theme colours reach the skin as Starlight.Theme.Custom.* Home window properties, with hex_1 to hex_4, instead of Theme.Custom.* skin strings. A Manual colour edit no longer rewrites guisettings.xml.
 The service checks the theme without file or XML reads while nothing changes, projects the Manual colours at startup, and reopens the Theme Picker before the visualiser settings update.
 NotifyAll(script.starlight,command[,json object]) runs theme.refresh, theme.restore, config.repair, config.focus, music.like and search in the running service. RunScript still runs every command, and a cold RunScript loads only the module the command needs.

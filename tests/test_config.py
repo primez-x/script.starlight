@@ -1883,6 +1883,15 @@ class PerformanceTests(ConfigCase):
         self.assertEqual(self.w.skin('Hub.1.Label'), 'Films')
         self.assertEqual(self.w.skin('Starlight.Config.Status'), 'ready')
 
+    def test_an_add_on_update_in_the_same_session_forces_a_full_repair(self):
+        self.repair_home()
+        reads = self.spy('read_raw')
+        self.assertEqual(self.config.repair(), 'ok')
+        self.assertEqual(reads, [])
+        self.config._version = '999.0.0'
+        self.assertEqual(self.config.repair(), 'ok')
+        self.assertEqual(len(reads), 1)
+
     def test_a_damaged_result_is_remembered_until_the_file_changes(self):
         self.w.write_raw('broken')
         self.assertEqual(self.config.repair(), 'damaged')

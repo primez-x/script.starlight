@@ -245,12 +245,33 @@ class QueuePerformanceTests(QueueCase):
     def test_idle_and_paused_playback_back_off(self):
         nexttrack = self.module('nexttrack')
         service = self.service()
+        monitor = nexttrack.QueueMonitor()
+        monitor.service = service
         self.state['speed'] = 0
+        monitor.onNotification('xbmc', 'Player.OnPause', '{}')
         self.assertEqual(service.refresh(), nexttrack.IDLE)
         self.assertEqual(self.home.getProperty('Starlight.NextTrack.Remaining'), '14')
         self.kodi.responses['Player.GetActivePlayers'] = {'result': [{'playerid': 1, 'type': 'video'}]}
         self.assertEqual(service.refresh(), nexttrack.IDLE)
         self.assertFalse(any(key.startswith('Starlight.NextTrack.') for key in self.home.props))
+
+    def test_buffering_keeps_the_active_cadence_until_a_pause_event(self):
+        # Kodi reports speed 0 while audio buffers. Only Player.OnPause means the user paused.
+        nexttrack = self.module('nexttrack')
+        service = self.service()
+        monitor = nexttrack.QueueMonitor()
+        monitor.service = service
+        self.state['speed'] = 0
+        self.assertEqual(service.refresh(), 1)
+        self.state['time'] = {'seconds': 10}
+        self.assertEqual(service.refresh(), 5)
+        monitor.onNotification('xbmc', 'Player.OnPause', '{}')
+        self.assertEqual(service.refresh(), nexttrack.IDLE)
+        for event in ('Player.OnResume', 'Player.OnPlay', 'Player.OnStop'):
+            monitor.onNotification('xbmc', 'Player.OnPause', '{}')
+            monitor.onNotification('xbmc', event, '{}')
+            with self.subTest(event=event):
+                self.assertEqual(service.refresh(), 5)
 
     def test_countdown_wakes_on_the_next_whole_second(self):
         self.state['time'] = {'minutes': 3, 'seconds': 46, 'milliseconds': 700}
@@ -362,6 +383,40 @@ class ServiceTests(RuntimeCase):
             self.notify('xbmc', method, '{}')
             with self.subTest(method=method):
                 self.assertEqual(self.home.getProperty('Starlight.Board.Token'), 'warm')
+
+    def run_service(self, ticks=1, during=None):
+        seen = []
+
+        class Monitor(self.service.ServiceMonitor):
+            def abortRequested(self):
+                return False
+
+            def waitForAbort(inner, timeout):
+                seen.append(during() if during else None)
+                return len(seen) >= ticks
+
+        with patch.object(self.service, 'ServiceMonitor', Monitor):
+            self.service.run()
+        return seen
+
+    def test_the_service_announces_while_listening_and_repairs_once_at_start(self):
+        live = self.run_service(during=lambda: self.home.getProperty('Starlight.Service'))
+        self.assertTrue(live[0], 'The skin cannot tell the service is listening')
+        self.assertEqual(self.home.getProperty('Starlight.Service'), '')
+        self.assertTrue(self.done.wait(2))
+        self.assertEqual([argv for argv, main in self.ran], [['config.repair']])
+
+    def test_another_skin_gets_no_startup_repair(self):
+        self.kodi.skin = 'skin.other'
+        self.run_service()
+        self.assertFalse(self.done.wait(.2))
+        self.assertEqual(self.ran, [])
+
+    def test_a_stopping_service_keeps_a_newer_service_announcement(self):
+        def replaced():
+            self.home.setProperty('Starlight.Service', 'newer')
+        self.run_service(during=replaced)
+        self.assertEqual(self.home.getProperty('Starlight.Service'), 'newer')
 
     def test_a_failing_refresh_never_stops_the_service_loop(self):
         logged = []
@@ -649,6 +704,30 @@ class SearchPerformanceTests(RuntimeCase):
                  and call['params'].get('properties') == ['cast']]
         self.assertEqual(len(casts), search.ACTOR_PAGES)
         self.assertEqual(len([r for r in records if r['type'] == 'person']), search.ACTOR_PAGES)
+
+    def test_final_response_completes_the_capped_people_scan(self):
+        search = self.module('search')
+        self.kodi.responses['VideoLibrary.GetMovies'] = lambda p: {'result': {
+            'movies': [{'movieid': 1, 'cast': [{'name': 'Dune Actor %d' % p['limits']['start']}]}]
+            if p.get('properties') == ['cast'] else [],
+            'limits': {'total': 1000, 'start': p['limits']['start'], 'end': p['limits']['start'] + 200}}}
+        staged = []
+        original = self.home.setProperty
+
+        def stage(name, value):
+            original(name, value)
+            if name.startswith('Starlight.Search.Response.'):
+                staged.append(json.loads(value))
+        self.home.setProperty = stage
+        for query, first in (('du', search.ACTOR_PAGES), ('d', 0)):
+            with self.subTest(query=query):
+                staged.clear()
+                self.home.setProperty('Starlight.Search.Request', '100.1')
+                self.home.setProperty('Starlight.Search.Query', query)
+                search.run({'request': '100.1', 'spotify': 'false'})
+                self.assertEqual([response['done'] for response in staged], [False, True])
+                self.assertEqual(staged[0]['counts']['people'], first)
+                self.assertEqual(staged[-1]['counts']['people'], 5)
 
     def test_parallel_providers_keep_source_order(self):
         self.kodi.conditions.update({'System.HasAddon(plugin.audio.spotifykodiconnect)',
