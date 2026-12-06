@@ -1,12 +1,15 @@
 """Kodi service entry point: theme state, next-track countdown, and warm NotifyAll commands."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+from pathlib import Path
 import threading
 import time
 import traceback
 
 import xbmc
 import xbmcgui
+import xbmcvfs
 
 from resources.lib.nexttrack import NextTrackService, QueueMonitor
 from resources.lib.themes import ThemeService
@@ -29,6 +32,59 @@ LIVENESS = 'Starlight.Service'
 SKIN = 'skin.starlight'
 # Seconds before the next try after a failed next-track refresh.
 RETRY = 1.0
+KEYMAP_NAME = 'starlight-visualisation.xml'
+KEYMAP_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<keymap>\n'
+    '  <Visualisation>\n'
+    '    <remote>\n'
+    '      <up>Up</up>\n'
+    '      <down>Down</down>\n'
+    '    </remote>\n'
+    '    <keyboard>\n'
+    '      <up>Up</up>\n'
+    '      <down>Down</down>\n'
+    '    </keyboard>\n'
+    '    <joystick profile="game.controller.default">\n'
+    '      <up>Up</up>\n'
+    '      <down>Down</down>\n'
+    '    </joystick>\n'
+    '  </Visualisation>\n'
+    '</keymap>\n'
+)
+
+
+class KeymapSync:
+    """Keep Starlight's Visualisation Up/Down keymap active only while Starlight runs."""
+
+    def __init__(self):
+        self.active = None
+
+    def sync(self):
+        want = xbmc.getSkinDir() == SKIN
+        if want == self.active:
+            return
+        profile = xbmcvfs.translatePath('special://profile/')
+        if not profile or not Path(profile).is_dir():
+            self.active = want
+            return
+        folder = Path(profile) / 'keymaps'
+        target = folder / KEYMAP_NAME
+        changed = False
+        if want:
+            folder.mkdir(parents=True, exist_ok=True)
+            existing = target.read_text(encoding='utf-8') if target.is_file() else None
+            if existing != KEYMAP_XML:
+                tmp = folder / (KEYMAP_NAME + '.tmp')
+                tmp.write_text(KEYMAP_XML, encoding='utf-8')
+                os.replace(tmp, target)
+                changed = True
+        elif target.is_file():
+            target.unlink()
+            changed = True
+        self.active = want
+        if changed:
+            xbmc.executebuiltin('Action(ReloadKeymaps)')
 
 
 def arguments(data):
@@ -118,6 +174,7 @@ def run():
     monitor = ServiceMonitor()
     monitor.service = service
     themes = ThemeService()
+    keymap = KeymapSync()
     service.clear()
     due = 0
     failures = {}
@@ -129,6 +186,7 @@ def run():
         monitor.serial.submit(execute, ['config.repair'])
     try:
         while not monitor.abortRequested():
+            guarded('keymap', keymap.sync, failures)
             guarded('theme', lambda: themes.refresh(force=monitor.take_theme()), failures)
             now = time.monotonic()
             if monitor.take_queue() or now >= due:

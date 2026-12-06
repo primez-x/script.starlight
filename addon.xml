@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="script.starlight" name="Starlight helpers" version="2.3.0" provider-name="primez-x">
+<addon id="script.starlight" name="Starlight helpers" version="2.3.1" provider-name="primez-x">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
@@ -18,7 +18,10 @@
     <description lang="en_GB">Configures hubs, submenus, widget sources, layouts, and pins. Publishes next-track metadata and the final fifteen-second countdown. Sends Like to Spotify Kodi Connect or YTM4K for the current track, routes other music actions through Spotify Kodi Connect, and ranks native library search results with optional Spotify and Plex sources.</description>
     <platform>all</platform>
     <license>GPL-2.0-or-later</license>
-    <news>v2.3.0
+    <news>v2.3.1
+Keep Up and Down routed to Music OSD and the Up next queue on the Music Now Playing screen for CEC remotes, keyboards, and gamepads while Starlight is active, and remove the managed keymap cleanly when switching to another skin.
+
+v2.3.0
 The helper service tells the skin while the service listens, so commands sent at startup or during an update restart still run, and the service checks the Home settings once at start. An update now applies new Home settings rules without a restart.
 Search finds every matching person in large libraries, and one-letter searches find people too. The fast first results still arrive at once.
 Manual theme colours are saved for the next start, so Startup and Home show the right colours from the first frame. A theme that fails to load is read again on the next check.

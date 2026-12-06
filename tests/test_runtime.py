@@ -450,6 +450,37 @@ class ServiceTests(RuntimeCase):
         self.assertTrue(any('KeyError' in message for message in errors))
         self.assertTrue(any('RuntimeError' in message for message in errors))
 
+    def test_keymap_sync_writes_while_starlight_runs_and_cleans_up_on_skin_switch(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            sys.modules['xbmcvfs'].translatePath = lambda path: root if path == 'special://profile/' else '/nonexistent/' + path
+            keymaps = Path(root) / 'keymaps'
+            keymaps.mkdir()
+            user_keymap = keymaps / 'gen.xml'
+            user_keymap.write_text('<keymap/>', encoding='utf-8')
+            target = keymaps / self.service.KEYMAP_NAME
+
+            def step():
+                if len(ticks) == 1:
+                    self.kodi.skin = 'skin.other'
+                elif len(ticks) == 3:
+                    self.kodi.skin = 'skin.starlight'
+                ticks.append(target.is_file())
+
+            ticks = []
+            self.run_service(ticks=5, during=step)
+            self.assertEqual(ticks, [True, True, False, False, True])
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_text(encoding='utf-8'), self.service.KEYMAP_XML)
+            self.assertEqual(user_keymap.read_text(encoding='utf-8'), '<keymap/>')
+            # ReloadKeymaps fires once on install, once on removal, and once on reinstall.
+            self.assertEqual(self.kodi.builtins.count('Action(ReloadKeymaps)'), 3)
+
+            # A second run with the matching file already on disk does not reload keymaps again.
+            self.kodi.builtins.clear()
+            self.run_service(ticks=2)
+            self.assertEqual(self.kodi.builtins.count('Action(ReloadKeymaps)'), 0)
+
 
 class LazyDispatchTests(RuntimeCase):
     def loaded(self):
