@@ -387,6 +387,17 @@ def write_visualiser_palette(stops, mode_idx):
         pass
 
 
+def sync_screensaver(accent, accent2):
+    """Write the theme colours into the hidden settings that screensaver.starlight reads at each start."""
+    addon = xbmcaddon.Addon('screensaver.starlight')
+    for key, value in (('theme_accent', accent), ('theme_accent2', accent2)):
+        try:
+            if addon.getSetting(key) != value:
+                addon.setSetting(key, value)
+        except RuntimeError:
+            pass
+
+
 def sync_visualiser(theme, palette=None, mode_idx=None):
     """Write palette.txt and the visualiser settings. A caller with a computed palette passes the palette."""
     stops, accent, accent2, _, _ = palette or palette_info(theme)
@@ -634,13 +645,14 @@ class ThemeService:
         setting = xbmc.getInfoLabel('Skin.CurrentColourTheme')
         mode_idx = _visualiser_mode_index()
         installed = xbmc.getCondVisibility('System.HasAddon(visualization.starlight)')
-        key = (setting, self.custom if setting == CUSTOM_SETTING else None, mode_idx, installed)
+        saver = xbmc.getCondVisibility('System.HasAddon(screensaver.starlight)')
+        key = (setting, self.custom if setting == CUSTOM_SETTING else None, mode_idx, installed, saver)
         if not loaded and key == self.key and window.getProperty(PREFIX + 'Name') == self.name:
             return
         theme = current(self.rows, setting, self.stops)
         palette = palette_info(theme)
         stops, accent, accent2, glow, backdrop = palette
-        state = (theme['setting'], stops, mode_idx, installed)
+        state = (theme['setting'], stops, mode_idx, installed, saver)
         changed = loaded or self.sent != state or window.getProperty(PREFIX + 'Name') != theme['name']
         if changed:
             for name, value in (
@@ -659,6 +671,8 @@ class ThemeService:
         if loaded and window.getProperty(PICKER + 'Pending') == theme['name']:
             xbmc.executebuiltin('ActivateWindow(11108)')
         if changed:
+            if saver:
+                sync_screensaver(accent, accent2)
             write_visualiser_palette(stops, mode_idx)
             if installed:
                 try:

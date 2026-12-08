@@ -248,6 +248,25 @@ class ThemePerformanceTests(ThemeCase):
         self.theme.ThemeService()
         self.assertEqual(self.custom(), {})
 
+    def test_service_writes_theme_colours_to_the_screensaver_once(self):
+        """Failure cases: the screensaver keeps the old colour after a theme change, an absent
+        screensaver gets settings, or every tick rewrites the settings."""
+        service = self.theme.ThemeService()
+        self.kodi.labels['Skin.CurrentColourTheme'] = 'Orion'
+        service.refresh()
+        self.assertFalse([write for write in self.writes if write[0] == 'screensaver.starlight'])
+        self.kodi.conditions.add('System.HasAddon(screensaver.starlight)')
+        service.refresh()
+        self.assertEqual(self.saved_settings[('screensaver.starlight', 'theme_accent')], 'F3ADD1')
+        self.assertEqual(self.saved_settings[('screensaver.starlight', 'theme_accent2')], '9ADCE8')
+        count = len(self.writes)
+        for _ in range(5):
+            service.refresh()
+        self.assertEqual(len(self.writes), count)
+        self.kodi.labels['Skin.CurrentColourTheme'] = 'Neon'
+        service.refresh()
+        self.assertEqual(self.saved_settings[('screensaver.starlight', 'theme_accent')], 'EC4899')
+
     def test_steady_ticks_read_no_files_and_write_no_properties(self):
         self.kodi.conditions.add('System.HasAddon(visualization.starlight)')
         self.kodi.labels['Skin.CurrentColourTheme'] = 'Neon'
